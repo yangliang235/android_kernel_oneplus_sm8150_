@@ -1,0 +1,1102 @@
+name: Build OnePlus-Sm8150-Kernel-OOS10
+
+# ============================================================================
+# OnePlus 7 / 7 Pro / 7T / 7T Pro (SM8150) - OxygenOS 10 / HydrogenOS 10
+#
+# Source   : yangliang235/android_kernel_oneplus_sm8150_ (fork of arter97's
+#            android_kernel_oneplus_sm8150), master (4.14.233, r71)
+# Defconfig: blu_spark_defconfig
+#
+# Everything below is applied at build time; nothing is committed to the kernel tree.
+#
+#  1. zstd dev      upstream zstd dev branch replaces lib/zstd, through zstd's own
+#                   contrib/linux-kernel import. crypto/zstd.c (the algorithm zram
+#                   uses) and the btrfs / squashfs wrappers are moved to the kernel
+#                   zstd API, and CONFIG_CRYPTO_ZSTD=y. Toggle: ZSTD_DEV.
+#  2. ZRAM ACTIME   CONFIG_ZRAM_TRACK_ENTRY_ACTIME (upstream 6.8 a7a0350583ba), adapted
+#                   to this tree. arter97's idle/writeback code reads ac_time
+#                   unconditionally, while the field only exists with
+#                   ZRAM_MEMORY_TRACKING - which blu_spark_defconfig does not set, so
+#                   zram_drv.c would not build without this.
+#  3. swappiness    the tree already has CONFIG_INCREASE_MAXIMUM_SWAPPINESS (max 200);
+#                   it is switched on, the default becomes 200, and a standard-named
+#                   "swappiness" sysctl is added next to arter97's "rswappiness".
+#  4. Re:Kernel     with network reporting, plus the fixes it needs on 4.14
+#                   (TF_UPDATE_TXN, SIGNAL rename, jobctl.h include, cfg rename,
+#                   init_net-only netfilter hooks, late_initcall, softirq guards).
+#  5. conservative  already CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y in blu_spark_defconfig;
+#                   it is verified after configuration.
+#
+# NoMount is not integrated.
+# ============================================================================
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_MAXSIZE: "2G"
+      CCACHE_HARDLINK: "true"
+      KERNEL_DEFCONFIG: "blu_spark_defconfig"
+      # This tree's Makefile predates LLVM=1 support (it forces GNU as and passes clang
+      # --target/--gcc-toolchain itself), so the compiler and linker are passed explicitly
+      # on every make command line (CC="ccache clang-14", LD=ld.lld-14).
+      KERNEL_CMDLINE: "ARCH=arm64 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- LD=ld.lld-14 O=out"
+      # "1": replace lib/zstd with upstream zstd dev and enable CONFIG_CRYPTO_ZSTD.
+      # "0": keep the stock 4.14 zstd (useful to tell a zstd problem apart from the rest).
+      ZSTD_DEV: "1"
+      # Compile-time default of vm.swappiness, 0..200.
+      SWAPPINESS_DEFAULT: "200"
+      # Re-Kernel is taken at this upstream commit, the one the fixes further down were
+      # written against. "main" follows upstream instead.
+      REKERNEL_COMMIT: "ac08296174d7fb2801c0eee1084f067a34f8a0fe"
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        submodules: 'true'
+        fetch-depth: 1
+
+    - name: Set up ccache
+      uses: hendrikmuhs/ccache-action@v1.2
+
+    - name: Remove unnecessary files
+      run: |
+        sudo rm -rf /opt/ghc
+        sudo rm -rf "/usr/local/share/boost"
+        sudo rm -rf /usr/share/dotnet
+        sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update -y
+        sudo apt install gcc-aarch64-linux-gnu -y
+        sudo apt install gcc-arm-linux-gnueabi -y
+        sudo apt install clang-14 lld-14 llvm-14 -y
+        sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip -y
+        git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
+        rm -rf AnyKernel3/.git
+
+    # ===== 1. zstd dev =====
+    - name: Import upstream zstd (dev) into lib/zstd
+      if: env.ZSTD_DEV == '1'
+      run: |
+        set -eu
+        git clone -q https://github.com/facebook/zstd.git zstd_tmp --branch dev --depth=1
+        echo "zstd dev commit: $(git -C zstd_tmp rev-parse HEAD)"
+
+        # zstd's own, CI-tested transform of lib/ into the form the kernel imports
+        # (the transform script needs nothing but a plain python3)
+        chmod +x zstd_tmp/contrib/freestanding_lib/freestanding.py
+        make -C zstd_tmp/contrib/linux-kernel libzstd > /dev/null
+        S=zstd_tmp/contrib/linux-kernel/linux
+        rm -rf lib/zstd
+        cp -r "$S/lib/zstd" lib/
+        rm -f include/linux/zstd.h include/linux/zstd_errors.h
+        cp "$S/include/linux/zstd.h" "$S/include/linux/zstd_lib.h" \
+           "$S/include/linux/zstd_errors.h" include/linux/
+        rm -rf zstd_tmp
+
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # Adapt an upstream zstd (dev branch) import to this 4.14 tree. Run from the kernel root,
+        # after `make -C contrib/linux-kernel libzstd` output has been copied into lib/zstd and
+        # include/linux/{zstd.h,zstd_lib.h,zstd_errors.h}.
+        #
+        # What a 4.14 tree lacks compared to the kernel the upstream integration targets:
+        #   1) Kconfig: CONFIG_ZSTD_COMMON (lib/zstd/Makefile builds zstd_common.o from it);
+        #   2) include/linux/limits.h, added in 4.15. zstd_lib.h includes it, and zstd_lib.h is
+        #      included by every user of the library, inside and outside lib/zstd - so it has to
+        #      be a real header here, not something on lib/zstd's private include path;
+        #   3) include/linux/unaligned.h, added later still. Only zstd's own mem.h includes it;
+        #      the asm-generic variant this tree has provides the same helpers, so a small
+        #      forwarding header on lib/zstd's include path is enough;
+        #   4) the `fallthrough` attribute macro (<linux/compiler_attributes.h>, 5.4+);
+        #   5) the three in-tree users of the old 1.3-era API: crypto/zstd.c (what zram uses),
+        #      fs/btrfs/zstd.c and fs/squashfs/zstd_wrapper.c.
+        import os
+        import re
+        import sys
+
+        TAG = "# [4.14-compat]"
+
+
+        def die(msg):
+            sys.exit("[zstd-dev] FAIL: " + msg)
+
+
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+
+
+        def wr(p, s):
+            d = os.path.dirname(p)
+            if d and not os.path.isdir(d):
+                os.makedirs(d)
+            with open(p, "w", newline="") as f:
+                f.write(s)
+
+
+        # ---------- 0) the import must be there ----------
+        for f in ("lib/zstd/zstd_compress_module.c", "lib/zstd/Makefile",
+                  "include/linux/zstd.h", "include/linux/zstd_lib.h", "include/linux/zstd_errors.h"):
+            if not os.path.exists(f):
+                die("%s is missing - the upstream import did not land in this tree" % f)
+        m = re.search(r"#define ZSTD_VERSION_MAJOR\s+(\d+).*?"
+                      r"#define ZSTD_VERSION_MINOR\s+(\d+).*?"
+                      r"#define ZSTD_VERSION_RELEASE\s+(\d+)", rd("include/linux/zstd_lib.h"), re.S)
+        if not m:
+            die("cannot read ZSTD_VERSION_* from include/linux/zstd_lib.h")
+        print("[zstd-dev] imported zstd version %s.%s.%s (dev)" % m.groups())
+
+        # ---------- 1) Kconfig ----------
+        p = "lib/Kconfig"
+        s = rd(p)
+        old = ("config ZSTD_COMPRESS\n\tselect XXHASH\n\ttristate\n\n"
+               "config ZSTD_DECOMPRESS\n\tselect XXHASH\n\ttristate\n")
+        new = ("config ZSTD_COMMON\n\tselect XXHASH\n\ttristate\n\n"
+               "config ZSTD_COMPRESS\n\tselect ZSTD_COMMON\n\ttristate\n\n"
+               "config ZSTD_DECOMPRESS\n\tselect ZSTD_COMMON\n\ttristate\n")
+        if "config ZSTD_COMMON" not in s:
+            if old not in s:
+                die("lib/Kconfig: the ZSTD_COMPRESS/ZSTD_DECOMPRESS blocks look unexpected")
+            wr(p, s.replace(old, new, 1))
+            print("[zstd-dev] lib/Kconfig: added ZSTD_COMMON, selected by ZSTD_COMPRESS/ZSTD_DECOMPRESS")
+        lm = rd("lib/Makefile")
+        for line in ("obj-$(CONFIG_ZSTD_COMPRESS) += zstd/", "obj-$(CONFIG_ZSTD_DECOMPRESS) += zstd/"):
+            if line not in lm:
+                die("lib/Makefile: missing '%s'" % line)
+
+        # ---------- 2) what this tree lacks, and only that ----------
+        compat = "lib/zstd/compat"
+
+        # <linux/limits.h> as the kernel has it since 4.15. It includes the uapi header it was
+        # split off from, so code that includes <linux/limits.h> for PATH_MAX & co keeps working
+        # now that the name resolves to this file. The kernel.h of this tree still defines the
+        # *_MAX/_MIN block that 4.15 moved here; it is repeated with the very same definitions,
+        # under one #ifndef, so an object that sees both headers gets no redefinition. The guard
+        # is deliberately not mainline's _LINUX_LIMITS_H: this tree's uapi/linux/limits.h still
+        # uses that name, and a file that had already included it would skip this one.
+        if not os.path.exists("include/linux/limits.h"):
+            wr("include/linux/limits.h", """\
+        /* SPDX-License-Identifier: GPL-2.0 */
+        /* [4.14-compat] backport of the kernel's include/linux/limits.h (4.15+), which the zstd
+         * import includes. Added at build time; the original of this tree has no such file. */
+        #ifndef _LINUX_KERNEL_LIMITS_H
+        #define _LINUX_KERNEL_LIMITS_H
+
+        #include <uapi/linux/limits.h>
+        #include <linux/types.h>
+
+        #define SIZE_MAX\t(~(size_t)0)
+        #define SSIZE_MAX\t((ssize_t)(SIZE_MAX >> 1))
+        #define PHYS_ADDR_MAX\t(~(phys_addr_t)0)
+
+        #define U8_MAX\t\t((u8)~0U)
+        #define S8_MAX\t\t((s8)(U8_MAX >> 1))
+        #define S8_MIN\t\t((s8)(-S8_MAX - 1))
+        #define U16_MAX\t\t((u16)~0U)
+        #define S16_MAX\t\t((s16)(U16_MAX >> 1))
+        #define S16_MIN\t\t((s16)(-S16_MAX - 1))
+        #define U32_MAX\t\t((u32)~0U)
+        #define S32_MAX\t\t((s32)(U32_MAX >> 1))
+        #define S32_MIN\t\t((s32)(-S32_MAX - 1))
+        #define U64_MAX\t\t((u64)~0ULL)
+        #define S64_MAX\t\t((s64)(U64_MAX >> 1))
+        #define S64_MIN\t\t((s64)(-S64_MAX - 1))
+
+        #ifndef INT_MAX
+        #define USHRT_MAX\t((u16)(~0U))
+        #define SHRT_MAX\t((s16)(USHRT_MAX>>1))
+        #define SHRT_MIN\t((s16)(-SHRT_MAX - 1))
+        #define INT_MAX\t\t((int)(~0U>>1))
+        #define INT_MIN\t\t(-INT_MAX - 1)
+        #define UINT_MAX\t(~0U)
+        #define LONG_MAX\t((long)(~0UL>>1))
+        #define LONG_MIN\t(-LONG_MAX - 1)
+        #define ULONG_MAX\t(~0UL)
+        #define LLONG_MAX\t((long long)(~0ULL>>1))
+        #define LLONG_MIN\t(-LLONG_MAX - 1)
+        #define ULLONG_MAX\t(~0ULL)
+        #endif
+
+        #endif /* _LINUX_KERNEL_LIMITS_H */
+        """)
+            print("[zstd-dev] compat: added include/linux/limits.h (4.15+, missing in this tree)")
+        for mac in ("SIZE_MAX", "INT_MAX", "UINT_MAX"):
+            if not re.search(r"#\s*define\s+%s\b" % mac, rd("include/linux/limits.h")):
+                die("include/linux/limits.h does not define %s, which zstd relies on" % mac)
+
+        # <linux/unaligned.h>: mem.h wants get_unaligned / put_unaligned and the _le / _be
+        # accessors; <asm/unaligned.h> of this tree gives exactly those.
+        if not os.path.exists("include/linux/unaligned.h"):
+            wr(compat + "/linux/unaligned.h", """\
+        /* SPDX-License-Identifier: GPL-2.0 */
+        /* """ + TAG + """ zstd's mem.h includes <linux/unaligned.h>; this tree only has the
+         * asm-generic variant, which provides the same helpers. Reached through -I lib/zstd/compat,
+         * so it is visible to lib/zstd/ only. */
+        #ifndef _LINUX_UNALIGNED_H
+        #define _LINUX_UNALIGNED_H
+
+        #include <asm/unaligned.h>
+
+        #endif /* _LINUX_UNALIGNED_H */
+        """)
+            print("[zstd-dev] compat: provide <linux/unaligned.h> -> <asm/unaligned.h>")
+
+        wr(compat + "/zstd_compat.h", """\
+        /* SPDX-License-Identifier: GPL-2.0 */
+        /* """ + TAG + """ force-included for the objects under lib/zstd/ only (see
+         * ccflags-y in lib/zstd/Makefile). Newer kernels get `fallthrough` from
+         * <linux/compiler_attributes.h>; 4.14 does not have it. */
+        #ifndef _ZSTD_414_COMPAT_H
+        #define _ZSTD_414_COMPAT_H
+
+        #ifndef fallthrough
+        #if defined(__clang__) || __GNUC__ >= 7
+        #define fallthrough __attribute__((__fallthrough__))
+        #else
+        #define fallthrough do {} while (0)\t/* fall through */
+        #endif
+        #endif
+
+        #endif /* _ZSTD_414_COMPAT_H */
+        """)
+
+        mk = rd("lib/zstd/Makefile")
+        if TAG not in mk:
+            mk = mk.rstrip("\n") + "\n\n" + TAG + "\n" + \
+                 "ccflags-y += -I$(srctree)/lib/zstd/compat\n" + \
+                 "ccflags-y += -include $(srctree)/lib/zstd/compat/zstd_compat.h\n"
+            wr("lib/zstd/Makefile", mk)
+            print("[zstd-dev] lib/zstd/Makefile: compat include path + force-include added")
+
+        # ---------- 3) users of the old API ----------
+        # The three files keep their structure; only what reaches into the library changes.
+        # The upstream names become the names the kernel exports since 5.17, as whole words, so
+        # log strings are renamed as well, which keeps the leftover check simple.
+        RENAMES = [
+            (r"\bZSTD_CCtx\b", "zstd_cctx"),
+            (r"\bZSTD_DCtx\b", "zstd_dctx"),
+            (r"\bZSTD_CStream\b", "zstd_cstream"),
+            (r"\bZSTD_DStream\b", "zstd_dstream"),
+            (r"\bZSTD_inBuffer\b", "zstd_in_buffer"),
+            (r"\bZSTD_outBuffer\b", "zstd_out_buffer"),
+            (r"\bZSTD_parameters\b", "zstd_parameters"),
+            (r"\bZSTD_isError\b", "zstd_is_error"),
+            (r"\bZSTD_getErrorCode\b", "zstd_get_error_code"),
+            (r"\bZSTD_getErrorName\b", "zstd_get_error_name"),
+            (r"\bZSTD_compressBound\b", "zstd_compress_bound"),
+            (r"\bZSTD_maxCLevel\b", "zstd_max_clevel"),
+            (r"\bZSTD_minCLevel\b", "zstd_min_clevel"),
+            (r"\bZSTD_CCtxWorkspaceBound\b", "zstd_cctx_workspace_bound"),
+            (r"\bZSTD_DCtxWorkspaceBound\b", "zstd_dctx_workspace_bound"),
+            (r"\bZSTD_CStreamWorkspaceBound\b", "zstd_cstream_workspace_bound"),
+            (r"\bZSTD_DStreamWorkspaceBound\b", "zstd_dstream_workspace_bound"),
+            (r"\bZSTD_initCCtx\b", "zstd_init_cctx"),
+            (r"\bZSTD_initDCtx\b", "zstd_init_dctx"),
+            (r"\bZSTD_initDStream\b", "zstd_init_dstream"),
+            (r"\bZSTD_initCStream\b", "zstd_init_cstream"),
+            (r"\bZSTD_resetDStream\b", "zstd_reset_dstream"),
+            (r"\bZSTD_compressStream\b", "zstd_compress_stream"),
+            (r"\bZSTD_compressCCtx\b", "zstd_compress_cctx"),
+            (r"\bZSTD_decompressStream\b", "zstd_decompress_stream"),
+            (r"\bZSTD_decompressDCtx\b", "zstd_decompress_dctx"),
+            (r"\bZSTD_flushStream\b", "zstd_flush_stream"),
+            (r"\bZSTD_endStream\b", "zstd_end_stream"),
+        ]
+        # renames where the signature changed as well. The order matters: BEFORE runs ahead of
+        # the plain renames, AFTER behind them.
+        #   BEFORE: ZSTD_initCStream(params, pledged, mem, sz)  -> zstd_init_cstream(&params, ...)
+        #           ZSTD_compressCCtx(c, d, dl, s, sl, params) -> zstd_compress_cctx(..., &params)
+        #   AFTER:  ZSTD_getParams(level, src_size, 0)          -> zstd_get_params(level, src_size)
+        #           *_workspace_bound(params.cParams)           -> *_workspace_bound(&params.cParams)
+        BEFORE = [
+            (r"\bZSTD_initCStream\(\s*params\s*,", "zstd_init_cstream(&params,"),
+            (r"(\bZSTD_compressCCtx\([^;]*?),\s*params\s*\)", r"\1, &params)"),
+        ]
+        AFTER = [
+            (r"\bZSTD_getParams\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*,\s*0\s*\)", r"zstd_get_params(\1, \2)"),
+            # the closing parenthesis of the call stays where it is: do not add one here
+            (r"(zstd_(?:cctx|cstream)_workspace_bound)\(\s*(params\.cParams)", r"\1(&\2"),
+        ]
+        ALLOWED = ("ZSTD_BTRFS_", "ZSTD_error_", "ZSTD_COMPRESSION")
+        for p in ("crypto/zstd.c", "fs/btrfs/zstd.c", "fs/squashfs/zstd_wrapper.c"):
+            if not os.path.exists(p):
+                continue
+            s = orig = rd(p)
+            for pat, rep in BEFORE + RENAMES + AFTER:
+                s = re.sub(pat, rep, s)
+            # what the file defines for itself may keep its ZSTD_ name
+            local = set(re.findall(r"#\s*define\s+(ZSTD_\w+)", s))
+            left = sorted(set(t for t in re.findall(r"\bZSTD_[A-Za-z0-9_]+", s)
+                              if t not in local and not t.startswith(ALLOWED)))
+            if left:
+                die("%s: still references the old zstd API: %s" % (p, ", ".join(left)))
+            if s != orig:
+                wr(p, s)
+                print("[zstd-dev] %s: moved to the kernel zstd API" % p)
+
+        for p, need in (("crypto/zstd.c", "zstd_compress_cctx("), ("fs/btrfs/zstd.c", "zstd_compress_stream("),
+                        ("fs/squashfs/zstd_wrapper.c", "zstd_decompress_stream(")):
+            if os.path.exists(p) and need not in rd(p):
+                die("%s: expected a call %s after the conversion" % (p, need[:-1]))
+
+        print("[zstd-dev] OK: lib/zstd is upstream dev, all in-tree users are on the kernel zstd API")
+
+        PY
+
+        # Nothing else in the tree may still use the old 1.3-era API: every ZSTD_ name of
+        # the old library starts with one of these words (ZSTD_BTRFS_*, ZSTD_COMPRESSION
+        # and ZSTD_error_* are not API names)
+        OTHER="$(grep -rIlE '\bZSTD_(CCtx|DCtx|CStream|DStream|inBuffer|outBuffer|parameters|init|compress|decompress|reset|flush|end|get|is|max|min)[A-Za-z0-9_]*' \
+          --include='*.c' --include='*.h' --include='*.S' \
+          --exclude-dir=zstd_tmp --exclude-dir=.git --exclude-dir=out . \
+          | grep -vE '^\./(lib/zstd/|include/linux/zstd)' || true)"
+        if [ -n "$OTHER" ]; then
+          echo "These files still use the old zstd API:"
+          echo "$OTHER"
+          exit 1
+        fi
+        echo "zstd dev imported: $(grep -E 'define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) ' include/linux/zstd_lib.h | awk '{print $3}' | tr '\n' '.')"
+
+    # ===== 2. zram =====
+    - name: Backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME (6.8 -> 4.14)
+      run: |
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # ZRAM access-time tracking without debugfs, adapted to arter97's zram. Run from kernel root.
+        #
+        # Upstream 6.8 commit a7a0350583ba ("zram: split memory-tracking and ac-time tracking")
+        # introduced CONFIG_ZRAM_TRACK_ENTRY_ACTIME so that ac_time can be compiled in without
+        # ZRAM_MEMORY_TRACKING (which pulls in debugfs).
+        #
+        # This tree needs it more than most: arter97's idle/writeback logic reads
+        # zram->table[index].ac_time from mark_idle() unconditionally, while the field only
+        # exists under CONFIG_ZRAM_MEMORY_TRACKING. With a config that does not enable
+        # ZRAM_MEMORY_TRACKING (e.g. blu_spark_defconfig) zram_drv.c therefore does not build.
+        #
+        # What this script does:
+        #   - adds the ZRAM_TRACK_ENTRY_ACTIME symbol, selected by ZRAM_MEMORY_TRACKING;
+        #   - moves the ac_time field, its reset in zram_free_page() and the real
+        #     zram_accessed() under the new symbol, keeping the debugfs parts under
+        #     ZRAM_MEMORY_TRACKING;
+        #   - makes mark_idle() safe when neither symbol is enabled.
+        import re
+        import sys
+
+        SYM = "CONFIG_ZRAM_TRACK_ENTRY_ACTIME"
+        MARK = "/* [zram-actime] ac_time is tracked independently of debugfs */"
+
+
+        def die(msg):
+            sys.exit("[zram-actime] FAIL: " + msg)
+
+
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+
+
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+
+
+        def replace_once(s, old, new, what):
+            n = s.count(old)
+            if n != 1:
+                die("expected exactly one match for %s, found %d" % (what, n))
+            return s.replace(old, new, 1)
+
+
+        # ---------- drivers/block/zram/Kconfig ----------
+        p = "drivers/block/zram/Kconfig"
+        s = rd(p)
+        if "config ZRAM_TRACK_ENTRY_ACTIME" not in s:
+            anchor = 'config ZRAM_MEMORY_TRACKING\n\tbool "Track zRam block status"\n\tdepends on ZRAM && DEBUG_FS\n'
+            block = (
+                "config ZRAM_TRACK_ENTRY_ACTIME\n"
+                "\tbool \"Track access time of zram entries\"\n"
+                "\tdepends on ZRAM\n"
+                "\thelp\n"
+                "\t  With this feature zram tracks the access time of every stored\n"
+                "\t  entry (page), which is what the idle page writeback logic uses to\n"
+                "\t  decide which pages are old enough to be written back.\n"
+                "\t  Upstream 6.8 commit a7a0350583ba split it out of\n"
+                "\t  ZRAM_MEMORY_TRACKING so that it no longer requires debugfs.\n"
+                "\n"
+            )
+            s = replace_once(s, anchor, block + anchor, "ZRAM_MEMORY_TRACKING in Kconfig")
+            wr(p, s)
+        s = rd(p)
+        m = re.search(r"config ZRAM_MEMORY_TRACKING\n((?:\t[^\n]*\n)+)", s)
+        if not m:
+            die("Kconfig: cannot parse the ZRAM_MEMORY_TRACKING block")
+        if "select ZRAM_TRACK_ENTRY_ACTIME" not in m.group(1):
+            dep = "\tdepends on ZRAM && DEBUG_FS\n"
+            if dep not in m.group(1):
+                die("Kconfig: ZRAM_MEMORY_TRACKING has no 'depends on ZRAM && DEBUG_FS'")
+            body = m.group(1).replace(dep, dep + "\tselect ZRAM_TRACK_ENTRY_ACTIME\n", 1)
+            s = s[:m.start(1)] + body + s[m.end(1):]
+            wr(p, s)
+        print("[zram-actime] Kconfig: ZRAM_TRACK_ENTRY_ACTIME added, selected by ZRAM_MEMORY_TRACKING")
+
+        # ---------- drivers/block/zram/zram_drv.h ----------
+        p = "drivers/block/zram/zram_drv.h"
+        s = rd(p)
+        s = s.replace(
+            "#ifdef CONFIG_ZRAM_MEMORY_TRACKING\n\tunsigned long long ac_time;\n#endif\n",
+            "#ifdef " + SYM + "\n\tunsigned long long ac_time;\n#endif\n")
+        if ("#ifdef " + SYM + "\n\tunsigned long long ac_time;\n#endif\n") not in s:
+            die("zram_drv.h: ac_time field not found")
+        wr(p, s)
+        print("[zram-actime] zram_drv.h: ac_time field is now guarded by " + SYM)
+
+        # ---------- drivers/block/zram/zram_drv.c ----------
+        p = "drivers/block/zram/zram_drv.c"
+        s = rd(p)
+
+        # 1) reset on free
+        s = s.replace(
+            "#ifdef CONFIG_ZRAM_MEMORY_TRACKING\n\tzram->table[index].ac_time = 0;\n#endif\n",
+            "#ifdef " + SYM + "\n\tzram->table[index].ac_time = 0;\n#endif\n")
+        if ("#ifdef " + SYM + "\n\tzram->table[index].ac_time = 0;\n#endif\n") not in s:
+            die("zram_drv.c: ac_time reset in zram_free_page() not found")
+
+        # 2) move the real zram_accessed() out of the debugfs block
+        real_def = (
+            "static void zram_accessed(struct zram *zram, u32 index)\n"
+            "{\n"
+            "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n"
+            "\tzram->table[index].ac_time = total_touch_clock;\n"
+            "}\n"
+            "\n")
+        stub = (
+            "static void zram_accessed(struct zram *zram, u32 index)\n"
+            "{\n"
+            "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n"
+            "};\n")
+        tail = (
+            "static void zram_debugfs_register(struct zram *zram) {};\n"
+            "static void zram_debugfs_unregister(struct zram *zram) {};\n"
+            "#endif\n")
+        new_accessed = (
+            "\n" + MARK + "\n"
+            "#ifdef " + SYM + "\n"
+            "static void zram_accessed(struct zram *zram, u32 index)\n"
+            "{\n"
+            "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n"
+            "\tzram->table[index].ac_time = total_touch_clock;\n"
+            "}\n"
+            "#else\n"
+            "static void zram_accessed(struct zram *zram, u32 index)\n"
+            "{\n"
+            "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n"
+            "};\n"
+            "#endif\n")
+        if MARK not in s:
+            s = replace_once(s, real_def, "", "real zram_accessed() definition")
+            s = replace_once(s, stub, "", "stub zram_accessed() definition")
+            s = replace_once(s, tail, tail + new_accessed, "end of the zram debugfs block")
+            wr(p, s)
+            print("[zram-actime] zram_drv.c: zram_accessed() moved under " + SYM)
+
+        # 3) mark_idle(): do not touch ac_time when the field does not exist
+        helper = (
+            "static bool zram_entry_is_old(struct zram *zram, int index,\n"
+            "\t\t\t      unsigned long long threshold)\n"
+            "{\n"
+            "#ifdef " + SYM + "\n"
+            "\treturn threshold >= zram->table[index].ac_time;\n"
+            "#else\n"
+            "\treturn true;\n"
+            "#endif\n"
+            "}\n"
+            "\n")
+        s = rd(p)
+        if "static bool zram_entry_is_old(" not in s:
+            s = replace_once(s,
+                             "// Returns the number of marked blocks\n",
+                             helper + "// Returns the number of marked blocks\n",
+                             "mark_idle() comment")
+            s = replace_once(s,
+                             "\t\t\t\tthreshold >= zram->table[index].ac_time) {\n",
+                             "\t\t\t\tzram_entry_is_old(zram, index, threshold)) {\n",
+                             "mark_idle() ac_time comparison")
+            wr(p, s)
+            print("[zram-actime] zram_drv.c: mark_idle() goes through zram_entry_is_old()")
+
+        # ---------- verification ----------
+        s = rd(p)
+        if "threshold >= zram->table[index].ac_time) {" in s:
+            die("zram_drv.c: mark_idle() still compares ac_time directly")
+        if s.count("static void zram_accessed(struct zram *zram, u32 index)") != 2:
+            die("zram_drv.c: expected two zram_accessed() definitions (real + stub)")
+        if s.count("zram->table[index].ac_time = total_touch_clock;") != 1:
+            die("zram_drv.c: expected exactly one place that updates ac_time")
+        print("[zram-actime] OK: ac_time is available whenever " + SYM + "=y, "
+              "independently of CONFIG_ZRAM_MEMORY_TRACKING")
+
+        PY
+
+    # ===== 3. swappiness =====
+    - name: Allow vm.swappiness up to 200
+      run: |
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # vm.swappiness 0-200 for arter97's 4.14 tree. Run from the kernel root.
+        #
+        # This tree already carries CONFIG_INCREASE_MAXIMUM_SWAPPINESS (max_swappiness = 200),
+        # but arter97 renamed the sysctl entry to "rswappiness", so /proc/sys/vm/swappiness does
+        # not exist. This script:
+        #   1) sets the compile-time default of vm_swappiness;
+        #   2) adds a second, standard-named "swappiness" entry bound to the same variable,
+        #      with the same 0..200 bound. "rswappiness" is kept as is.
+        # The upper bound itself is enabled via CONFIG_INCREASE_MAXIMUM_SWAPPINESS=y in .config.
+        import os
+        import re
+        import sys
+
+        DEFAULT = int(os.environ.get("SWAPPINESS_DEFAULT", "200"))
+        if not 0 <= DEFAULT <= 200:
+            sys.exit("SWAPPINESS_DEFAULT must be within 0..200, got %d" % DEFAULT)
+
+
+        def die(msg):
+            sys.exit("[swappiness] FAIL: " + msg)
+
+
+        def rd(p):
+            # newline="" keeps line endings untouched on every platform
+            with open(p, "r", newline="") as f:
+                return f.read()
+
+
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+
+
+        # ---------- mm/vmscan.c: default value ----------
+        p = "mm/vmscan.c"
+        s = rd(p)
+        m = re.search(r"^int vm_swappiness = (\d+);$", s, re.M)
+        if not m:
+            die("mm/vmscan.c: cannot find 'int vm_swappiness = N;'")
+        old = int(m.group(1))
+        if old != DEFAULT:
+            wr(p, s[:m.start()] + "int vm_swappiness = %d;" % DEFAULT + s[m.end():])
+        print("[swappiness] mm/vmscan.c: default %d -> %d" % (old, DEFAULT))
+
+        # reclaim priority formula: anon_prio = swappiness; file_prio = 200 - anon_prio.
+        # With swappiness == 200 file_prio becomes 0, which is what upstream relies on since 6.11.
+        if not re.search(r"anon_prio\s*=\s*swappiness\s*;", s) or \
+           not re.search(r"file_prio\s*=\s*200\s*-\s*anon_prio\s*;", s):
+            die("mm/vmscan.c: unexpected reclaim priority formula (anon_prio/file_prio) "
+                "- swappiness above 100 would not behave as upstream")
+
+        # ---------- kernel/sysctl.c: sysctl entries ----------
+        p = "kernel/sysctl.c"
+        s = rd(p)
+        if "CONFIG_INCREASE_MAXIMUM_SWAPPINESS" not in s:
+            die("kernel/sysctl.c: CONFIG_INCREASE_MAXIMUM_SWAPPINESS support is missing in this tree")
+        if not re.search(r"static int max_swappiness = 200;", s):
+            die("kernel/sysctl.c: expected 'static int max_swappiness = 200;'")
+
+        # one vm_table entry: from "\t{" up to the first "\t},"; intermediate lines may be
+        # anything, including preprocessor directives
+        LINE = r"(?!\t\},)[^\n]*\n"
+        ENTRY = r"\n\t\{\n(?:" + LINE + r")*?\t\t\.data\t+= &vm_swappiness,\n(?:" + LINE + r")*?\t\},\n"
+        m = re.search(ENTRY, s)
+        if not m:
+            die("kernel/sysctl.c: cannot locate the sysctl entry bound to vm_swappiness")
+        block = m.group(0)
+        name = re.search(r'\.procname\s*=\s*"([^"]+)"', block).group(1)
+        if ".procname\t= \"swappiness\"," in s:
+            print("[swappiness] kernel/sysctl.c: a standard \"swappiness\" entry already exists")
+        elif name == "swappiness":
+            print("[swappiness] kernel/sysctl.c: entry already named \"swappiness\"")
+        else:
+            new_block = block.replace('"%s"' % name, '"swappiness"', 1)
+            wr(p, s[:m.end()] + new_block + s[m.end():])
+            print("[swappiness] kernel/sysctl.c: added standard \"swappiness\" entry next to \"%s\"" % name)
+
+        s = rd(p)
+        n = len(re.findall(r'\.procname\s*=\s*"swappiness"', s))
+        if n != 1:
+            die("kernel/sysctl.c: expected exactly one \"swappiness\" entry, found %d" % n)
+        print("[swappiness] OK: /proc/sys/vm/swappiness and /proc/sys/vm/%s share vm_swappiness, "
+              "default %d, max 200 when CONFIG_INCREASE_MAXIMUM_SWAPPINESS=y" % (name, DEFAULT))
+
+        PY
+
+    # ===== 4. Re-Kernel =====
+    - name: Integrate Re-Kernel (network on)
+      run: |
+        set -eu
+        git init -q rekernel_tmp
+        git -C rekernel_tmp fetch -q --depth=1 https://github.com/Sakion-Team/Re-Kernel.git "$REKERNEL_COMMIT"
+        git -C rekernel_tmp checkout -q --detach FETCH_HEAD
+        echo "Re-Kernel commit: $(git -C rekernel_tmp rev-parse HEAD)"
+        if [ ! -f rekernel_tmp/Integrate/patches.sh ]; then
+          echo "Re-Kernel's Integrate/patches.sh is gone - upstream layout changed?"
+          exit 1
+        fi
+        # copies the driver into drivers/rekernel, wires drivers/Kconfig and
+        # drivers/Makefile, hooks drivers/android/binder.c and kernel/signal.c
+        bash rekernel_tmp/Integrate/patches.sh
+        rm -rf rekernel_tmp
+
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # Finish and verify the Re-Kernel wiring after upstream's Integrate/patches.sh.
+        # Run from the kernel root, right after `bash rekernel_tmp/Integrate/patches.sh`.
+        #
+        # patches.sh applies its edits with sed against anchor strings. When an anchor is
+        # missing it prints an error and moves on, so a kernel could be built with Re-Kernel
+        # only half integrated. This script adds whatever patches.sh skipped when that is
+        # safe (Kconfig/Makefile wiring) and refuses to continue when a hook is missing.
+        import os
+        import re
+        import sys
+
+
+        def die(msg):
+            sys.exit("[rekernel] FAIL: " + msg)
+
+
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+
+
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+
+
+        # ---------- 1) the driver ----------
+        for f in ("drivers/rekernel/rekernel.c", "drivers/rekernel/rekernel.h",
+                  "drivers/rekernel/Kconfig", "drivers/rekernel/Makefile"):
+            if not os.path.exists(f):
+                die("%s is missing - patches.sh did not copy the driver" % f)
+
+        # ---------- 2) Kconfig / Makefile wiring ----------
+        p = "drivers/Kconfig"
+        s = rd(p)
+        LINE = 'source "drivers/rekernel/Kconfig"'
+        found = [i for i, l in enumerate(s.split("\n")) if l == LINE]
+        if not found:
+            lines = s.split("\n")
+            ends = [i for i, l in enumerate(lines) if l == "endmenu"]
+            if not ends:
+                die("drivers/Kconfig: no 'endmenu' to insert the Re-Kernel source line before")
+            lines[ends[-1]:ends[-1]] = ["", LINE]
+            wr(p, "\n".join(lines))
+            print("[rekernel] drivers/Kconfig: source line added")
+        elif len(found) > 1:
+            # patches.sh inserts before every 'endmenu'; one source line is enough
+            lines = [l for i, l in enumerate(s.split("\n")) if i == found[-1] or l != LINE]
+            wr(p, "\n".join(lines))
+            print("[rekernel] drivers/Kconfig: %d duplicate source lines removed" % (len(found) - 1))
+
+        p = "drivers/Makefile"
+        s = rd(p)
+        if "obj-$(CONFIG_REKERNEL) += rekernel/" not in s:
+            wr(p, s.rstrip("\n") + "\n\nobj-$(CONFIG_REKERNEL) += rekernel/\n")
+            print("[rekernel] drivers/Makefile: rekernel/ added")
+
+        # ---------- 3) the kernel hooks ----------
+        HOOKS = [
+            ("drivers/android/binder.c", r"^#include <\.\./rekernel/rekernel\.h>$",
+             "binder.c: Re-Kernel include"),
+            ("drivers/android/binder.c", r"^void rekernel_binder_transaction\(",
+             "binder.c: rekernel_binder_transaction()"),
+            ("drivers/android/binder.c", r"^\trekernel_binder_transaction\(reply, t, target_node, tr\);$",
+             "binder.c: call in binder_transaction()"),
+            ("kernel/signal.c", r"^#include <\.\./drivers/rekernel/rekernel\.h>$",
+             "signal.c: Re-Kernel include"),
+            ("kernel/signal.c", r"rekernel_report\((?:RK_)?SIGNAL, sig,",
+             "signal.c: rekernel_report() call in do_send_sig_info()"),
+        ]
+        missing = [what for path, pat, what in HOOKS if not re.search(pat, rd(path), re.M)]
+        if missing:
+            die("patches.sh did not apply these hooks:\n    " + "\n    ".join(missing) +
+                "\n  The anchors in this kernel differ from what the script expects. The binder and "
+                "signal hooks are the core of Re-Kernel, so stop here instead of building a kernel "
+                "without them.")
+        print("[rekernel] hooks verified in drivers/android/binder.c and kernel/signal.c")
+
+        # ---------- 4) JOBCTL_TRAP_FREEZE ----------
+        # Re-Kernel's jobctl_frozen() reads task->jobctl & JOBCTL_TRAP_FREEZE (bit 23), which the
+        # cgroup v2 freezer brought in. 4.14 has no such macro and bit 23 is free (22 = LISTENING).
+        # Only the two defines are added: without the v2 freezer the bit is never set and Re-Kernel's
+        # frozen_task_group() falls back to cgroup_freezing(), i.e. the v1 freezer.
+        p = "include/linux/sched/jobctl.h"
+        s = rd(p)
+        if "JOBCTL_TRAP_FREEZE" not in s:
+            if re.search(r"_BIT[ \t]+23\b", s):
+                die("include/linux/sched/jobctl.h: bit 23 is already in use, not adding JOBCTL_TRAP_FREEZE")
+            m = re.search(r"^#define JOBCTL_LISTENING_BIT[^\n]*\n", s, re.M)
+            if not m:
+                die("include/linux/sched/jobctl.h: JOBCTL_LISTENING_BIT not found")
+            s = s[:m.end()] + "#define JOBCTL_TRAP_FREEZE_BIT\t23\t/* trap for cgroup freezer */\n" + s[m.end():]
+            m = re.search(r"^#define JOBCTL_LISTENING[ \t]+[^\n]*\n", s, re.M)
+            if not m:
+                die("include/linux/sched/jobctl.h: JOBCTL_LISTENING not found")
+            s = s[:m.end()] + "#define JOBCTL_TRAP_FREEZE\t(1UL << JOBCTL_TRAP_FREEZE_BIT)\n" + s[m.end():]
+            wr(p, s)
+            print("[rekernel] include/linux/sched/jobctl.h: JOBCTL_TRAP_FREEZE (bit 23) defined")
+
+        s = rd(p)
+        if not (re.search(r"^#define JOBCTL_TRAP_FREEZE_BIT[ \t]+23\b", s, re.M) and
+                re.search(r"^#define JOBCTL_TRAP_FREEZE[ \t]+\(1UL << JOBCTL_TRAP_FREEZE_BIT\)", s, re.M)):
+            die("include/linux/sched/jobctl.h: JOBCTL_TRAP_FREEZE defines are incomplete")
+        print("[rekernel] OK: driver, Kconfig, Makefile, binder/signal hooks and jobctl bit are in place")
+
+        PY
+
+    - name: Fix Re-Kernel build on kernel 4.14
+      run: |
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # Make the Re-Kernel driver build and behave on a 4.14 kernel. Run from the kernel root,
+        # after upstream's Integrate/patches.sh and wire_rekernel.py.
+        #
+        #  A) TF_UPDATE_TXN: the code patches.sh injects into binder.c uses this flag, which
+        #     upstream binder only got in 5.17. Add it to the uapi enum (0x40 is free).
+        #  B) SIGNAL: rekernel.h's enum report_type has a member named SIGNAL, which collides
+        #     with enum members of the same name in vendor headers. Rename to RK_SIGNAL
+        #     (rekernel.h / rekernel.c / signal.c; numeric value unchanged).
+        #  C) patches.sh overwrites drivers/rekernel with its pristine copy, so the driver
+        #     needs #include <linux/sched/jobctl.h> for JOBCTL_TRAP_FREEZE.
+        #  D) Link error: rekernel.c's global `struct netlink_kernel_cfg cfg` collides with the
+        #     global `cfg` of drivers/input/misc/vl53L1/stmvl53l1_ipp_nl.c. Make it static and
+        #     rename it.
+        #  E) Boot crash ("Aiee, killing interrupt handler!"): the network hook runs in softirq,
+        #     while Re-Kernel initialises lazily (netlink_kernel_create / proc_mkdir /
+        #     nf_register_net_hooks all sleep) on the first reported event. Initialise from a
+        #     late_initcall instead and register the netfilter hooks for init_net only.
+        #  F) Hard guards for the case where a softirq still runs first: never initialise in
+        #     atomic context, never dereference a NULL netlink socket.
+        import os
+        import re
+        import sys
+
+
+        def die(msg):
+            sys.exit("[rekernel-fix] FAIL: " + msg)
+
+
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+
+
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+
+
+        # ---- A) TF_UPDATE_TXN ----
+        bh = "include/uapi/linux/android/binder.h"
+        if not os.path.exists(bh):
+            die("cannot find " + bh)
+        s = rd(bh)
+        if "TF_UPDATE_TXN" not in s:
+            m = re.search(r"(enum transaction_flags\s*\{)(.*?)(\};)", s, re.S)
+            if not m:
+                die("cannot find 'enum transaction_flags' in " + bh)
+            body = m.group(2).rstrip()
+            # the last enumerator may carry a trailing comment: decide on the bare text
+            bare = re.sub(r"/\*.*?\*/", "", body, flags=re.S).rstrip()
+            if not bare.endswith(","):
+                body += ","
+            body += "\n\tTF_UPDATE_TXN = 0x40, /* update outdated pending async txn */\n"
+            wr(bh, s[:m.start(2)] + body + s[m.end(2):])
+            print("[rekernel-fix] A: TF_UPDATE_TXN = 0x40 added to " + bh)
+        else:
+            print("[rekernel-fix] A: TF_UPDATE_TXN already present")
+        if "TF_UPDATE_TXN" not in rd(bh):
+            die("TF_UPDATE_TXN injection failed")
+
+        # ---- B) SIGNAL -> RK_SIGNAL ----
+        rh, rc, sc = "drivers/rekernel/rekernel.h", "drivers/rekernel/rekernel.c", "kernel/signal.c"
+        for p in (rh, rc, sc):
+            if not os.path.exists(p):
+                die("cannot find " + p)
+
+        s = rd(rh)
+        s, n = re.subn(r"(enum report_type\s*\{)([^}]*?)(\bSIGNAL\b)",
+                       lambda mm: mm.group(1) + mm.group(2) + "RK_SIGNAL", s, count=1, flags=re.S)
+        if n != 1 and "RK_SIGNAL" not in s:
+            die("rekernel.h: 'SIGNAL' not found in enum report_type")
+        wr(rh, s)
+        print("[rekernel-fix] B: rekernel.h SIGNAL -> RK_SIGNAL (%d)" % n)
+
+        s = rd(rc)
+        s, n = re.subn(r"\bcase SIGNAL\b", "case RK_SIGNAL", s)
+        if n < 1 and "case RK_SIGNAL" not in s:
+            die("rekernel.c: 'case SIGNAL' not found")
+        wr(rc, s)
+        print("[rekernel-fix] B: rekernel.c case SIGNAL -> case RK_SIGNAL (%d)" % n)
+
+        s = rd(sc)
+        s, n = re.subn(r"rekernel_report\(SIGNAL\b", "rekernel_report(RK_SIGNAL", s)
+        if n < 1 and "rekernel_report(RK_SIGNAL" not in s:
+            die("signal.c: 'rekernel_report(SIGNAL, ...)' not found")
+        wr(sc, s)
+        print("[rekernel-fix] B: signal.c rekernel_report(SIGNAL -> RK_SIGNAL (%d)" % n)
+
+        blk = re.search(r"enum report_type\s*\{(.*?)\};", rd(rh), re.S).group(1)
+        if re.search(r"\bSIGNAL\b", blk):
+            die("rekernel.h: enum report_type still contains SIGNAL")
+        if "case RK_SIGNAL" not in rd(rc) or "rekernel_report(RK_SIGNAL" not in rd(sc):
+            die("SIGNAL rename is incomplete")
+
+        # ---- C) rekernel.h needs <linux/sched/jobctl.h> ----
+        s = rd(rh)
+        if "sched/jobctl.h" not in s:
+            s2, n = re.subn(r"(#define\s+__REKERNEL_H\s*\n)",
+                            r'\1#include <linux/sched/jobctl.h>\n', s, count=1)
+            if n != 1:
+                s2 = "#include <linux/sched/jobctl.h>\n" + s
+            wr(rh, s2)
+            print("[rekernel-fix] C: rekernel.h includes <linux/sched/jobctl.h>")
+        if "sched/jobctl.h" not in rd(rh):
+            die("rekernel.h: jobctl.h include was not added")
+
+        # ---- D) duplicate symbol `cfg` ----
+        s = rd(rc)
+        if "static struct netlink_kernel_cfg rekernel_cfg" not in s:
+            s, n1 = re.subn(r"\bstruct\s+netlink_kernel_cfg\s+cfg\b",
+                            "static struct netlink_kernel_cfg rekernel_cfg", s, count=1)
+            s, n2 = re.subn(r"(&)\s*cfg\b", r"\1rekernel_cfg", s)
+            if n1 != 1 or n2 < 1:
+                die("rekernel.c: 'struct netlink_kernel_cfg cfg' / '&cfg' not found (%d, %d)" % (n1, n2))
+            wr(rc, s)
+            print("[rekernel-fix] D: rekernel.c cfg -> static rekernel_cfg (%d references)" % n2)
+        src = rd(rc)
+        if "static struct netlink_kernel_cfg rekernel_cfg" not in src or re.search(r"&cfg\b", src):
+            die("rekernel.c: cfg rename is incomplete")
+
+        # ---- E) initialise in process context, register hooks for init_net only ----
+        s = rd(rc)
+        if "for_each_net(net)" in s:
+            repl = (
+                "int register_netfilter(void) {\n"
+                "\tint rc;\n"
+                "\trc = nf_register_net_hooks(&init_net, rekernel_nf_ops, ARRAY_SIZE(rekernel_nf_ops));\n"
+                "\tif (rc) {\n"
+                "\t\tpr_err(\"register netfilter hooks failed, rc=%d\\n\", rc);\n"
+                "\t\treturn -1;\n"
+                "\t}\n"
+                "\treturn LINE_SUCCESS;\n"
+                "}"
+            )
+            # a function as replacement keeps the "\n" inside pr_err() a C escape
+            s, n = re.subn(r"int\s+register_netfilter\(void\)\s*\{.*?\n\}",
+                           lambda m: repl, s, count=1, flags=re.S)
+            if n != 1:
+                die("rekernel.c: register_netfilter() not found")
+            wr(rc, s)
+            print("[rekernel-fix] E: netfilter hooks are registered for init_net only")
+        s = rd(rc)
+        if "rekernel_boot_init" not in s:
+            s = s.rstrip() + (
+                "\n\n/* initialise in process context: never lazily from a softirq */\n"
+                "static int __init rekernel_boot_init(void)\n"
+                "{\n"
+                "\treturn start_rekernel();\n"
+                "}\n"
+                "late_initcall(rekernel_boot_init);\n"
+            )
+            wr(rc, s)
+            print("[rekernel-fix] E: late_initcall(rekernel_boot_init) added")
+        boot = rd(rc)
+        if "late_initcall(rekernel_boot_init)" not in boot or "for_each_net(net)" in boot:
+            die("rekernel.c: boot-time initialisation is incomplete")
+
+        # ---- F) guards against atomic context and a NULL socket ----
+        s = rd(rc)
+        if "#include <linux/hardirq.h>" not in s:
+            if '#include "rekernel.h"' in s:
+                s = s.replace('#include "rekernel.h"',
+                              '#include "rekernel.h"\n#include <linux/hardirq.h> /* in_interrupt() */', 1)
+            else:
+                s = "#include <linux/hardirq.h> /* in_interrupt() */\n" + s
+            wr(rc, s)
+        if "[rekernel-fix] irq guard" not in s:
+            m = re.search(r"(static\s+int\s+start_rekernel\(void\)\s*\{\s*\n\s*if\s*\(netlink_unit\)\s*\n\s*return\s+0;)", s)
+            if not m:
+                die("rekernel.c: start_rekernel() fast path not found")
+            guard = ("\n\t/* [rekernel-fix] irq guard: never initialise in atomic context */\n"
+                     "\tif (in_interrupt())\n"
+                     "\t\treturn -LINE_ERROR;")
+            s = s[:m.end(1)] + guard + s[m.end(1):]
+            wr(rc, s)
+            print("[rekernel-fix] F: start_rekernel() refuses to run in atomic context")
+        s = rd(rc)
+        if "[rekernel-fix] socket guard" not in s:
+            m = re.search(r"(static\s+int\s+sendMessage\(char\*\s+packet_buffer,\s*uint16_t\s+len\)\s*\{)", s)
+            if not m:
+                die("rekernel.c: sendMessage() not found")
+            guard = ("\n\t/* [rekernel-fix] socket guard: nothing to send through yet */\n"
+                     "\tif (!netlink_socket)\n"
+                     "\t\treturn -LINE_ERROR;")
+            s = s[:m.end(1)] + guard + s[m.end(1):]
+            wr(rc, s)
+            print("[rekernel-fix] F: sendMessage() drops packets while the socket is NULL")
+        guard = rd(rc)
+        if "irq guard" not in guard or "socket guard" not in guard:
+            die("rekernel.c: guards are incomplete")
+
+        print("[rekernel-fix] OK: Re-Kernel is ready to build on 4.14")
+
+        PY
+
+    # ===== configure =====
+    - name: Configure kernel
+      run: |
+        set -eu
+        make $KERNEL_CMDLINE $KERNEL_DEFCONFIG CC="ccache clang-14"
+
+        # Appended to out/.config directly: the last assignment wins, so options
+        # that blu_spark_defconfig leaves out or turns off are forced on here.
+        OPTS="
+        CONFIG_KALLSYMS=y
+        CONFIG_KALLSYMS_ALL=y
+        CONFIG_ZRAM=y
+        CONFIG_ZRAM_WRITEBACK=y
+        CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y
+        CONFIG_BLK_DEV_LOOP_MIN_COUNT=128
+        CONFIG_OVERLAY_FS=y
+        CONFIG_OVERLAY_FS_REDIRECT_DIR=y
+        CONFIG_NAMESPACES=y
+        CONFIG_UTS_NS=y
+        CONFIG_IPC_NS=y
+        CONFIG_USER_NS=y
+        CONFIG_PID_NS=y
+        CONFIG_NET_NS=y
+        CONFIG_REKERNEL=y
+        CONFIG_REKERNEL_NETWORK=y
+        CONFIG_NETFILTER=y
+        CONFIG_NETFILTER_ADVANCED=y
+        CONFIG_INCREASE_MAXIMUM_SWAPPINESS=y
+        CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
+        "
+        if [ "$ZSTD_DEV" = "1" ]; then
+          OPTS="$OPTS CONFIG_CRYPTO_ZSTD=y"
+        fi
+        # unquoted on purpose: word splitting turns $OPTS into one argument per line
+        printf '%s\n' $OPTS >> out/.config
+        make $KERNEL_CMDLINE olddefconfig CC="ccache clang-14"
+
+        REQ="
+        CONFIG_ZRAM CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+        CONFIG_REKERNEL CONFIG_REKERNEL_NETWORK CONFIG_NETFILTER
+        CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL
+        CONFIG_OVERLAY_FS CONFIG_NAMESPACES CONFIG_USER_NS
+        CONFIG_INCREASE_MAXIMUM_SWAPPINESS CONFIG_CPU_FREQ_GOV_CONSERVATIVE
+        "
+        if [ "$ZSTD_DEV" = "1" ]; then
+          REQ="$REQ CONFIG_CRYPTO_ZSTD CONFIG_ZSTD_COMPRESS CONFIG_ZSTD_DECOMPRESS CONFIG_ZSTD_COMMON"
+        fi
+        MISSING=""
+        for sym in $REQ; do
+          grep -q "^$sym=y$" out/.config || MISSING="$MISSING $sym"
+        done
+        if [ -n "$MISSING" ]; then
+          echo "These options did not make it into the configuration:$MISSING"
+          exit 1
+        fi
+
+        echo ""
+        echo "== effective configuration"
+        grep -E "^CONFIG_(ZRAM|ZRAM_WRITEBACK|ZRAM_TRACK_ENTRY_ACTIME|ZRAM_MEMORY_TRACKING|REKERNEL|REKERNEL_NETWORK|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|ZSTD_COMMON|INCREASE_MAXIMUM_SWAPPINESS|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_DEFAULT_GOV_[A-Z]+|USER_NS|KALLSYMS_ALL|LOCALVERSION)=" out/.config || true
+        if [ "$ZSTD_DEV" = "1" ]; then
+          echo "zstd: $(grep -E 'define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) ' include/linux/zstd_lib.h | awk '{print $3}' | tr '\n' '.') (upstream dev)"
+        else
+          echo "zstd: stock 4.14 (ZSTD_DEV=0)"
+        fi
+
+    - name: Early compile of the patched code
+      run: |
+        # Only the objects touched by the steps above: a problem in them shows up
+        # here, in a few hundred lines of log, instead of in the middle of the
+        # full build.
+        TARGETS="drivers/block/zram/ drivers/android/ drivers/rekernel/ kernel/signal.o kernel/sysctl.o mm/vmscan.o"
+        if [ "$ZSTD_DEV" = "1" ]; then
+          TARGETS="lib/zstd/ crypto/zstd.o $TARGETS"
+        fi
+        make $KERNEL_CMDLINE CC="ccache clang-14" $TARGETS
+
+    - name: Build Kernel & Package Zip
+      run: |
+        set -eu
+        make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
+        ls -la out/arch/arm64/boot/Image
+        echo "kernel release: $(cat out/include/generated/utsrelease.h)"
+
+        cp out/arch/arm64/boot/Image AnyKernel3/
+        printf '%s\n' \
+          '### AnyKernel3 Ramdisk Mod Script' \
+          '## osm0sis @ xda-developers' \
+          '' \
+          '### AnyKernel setup' \
+          '# begin properties' \
+          "properties() { '" \
+          'kernel.string=APatch Ready Kernel OOS10 (ReKernel-Net + ZRAM-ACTIME + zstd-dev)' \
+          'do.devicecheck=1' \
+          'do.modules=0' \
+          'do.systemless=1' \
+          'do.cleanup=1' \
+          'do.cleanuponabort=0' \
+          'device.name1=OnePlus7' \
+          'device.name2=OnePlus7Pro' \
+          'device.name3=OnePlus7T' \
+          'device.name4=OnePlus7TPro' \
+          'device.name5=guacamole' \
+          'device.name6=guacamoleb' \
+          'device.name7=hotdog' \
+          'device.name8=hotdogb' \
+          'supported.versions=10.0' \
+          'supported.patchlevels=' \
+          "'; } # end properties" \
+          '' \
+          '### AnyKernel install' \
+          '' \
+          'block=/dev/block/bootdevice/by-name/boot;' \
+          'is_slot_device=1;' \
+          'ramdisk_compression=auto;' \
+          'patch_vbmeta_flag=auto;' \
+          '' \
+          '. tools/ak3-core.sh;' \
+          '' \
+          'split_boot;' \
+          '' \
+          'flash_boot;' \
+          '## end boot install' \
+          > AnyKernel3/anykernel.sh
+
+        ZIP="OP7-OOS10-kernel-APatchReady$(date +%Y%m%d).zip"
+        ( cd AnyKernel3 && zip -r9 "../$ZIP" * -x README.md )
+        ls -la "$ZIP"
+
+    - name: Upload Kernel Zip
+      uses: actions/upload-artifact@v4
+      with:
+        name: OP7-OOS10-kernel-APatchReady
+        path: "*.zip"
