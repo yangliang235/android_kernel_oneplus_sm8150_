@@ -11,7 +11,7 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #
 #  1. zstd dev      upstream zstd dev branch replaces lib/zstd, through zstd's own
 #                   contrib/linux-kernel import. crypto/zstd.c (the algorithm zram
-#                   uses) and the btrfs / squashfs wrappers are moved to the kernel
+#                   uses) and the btrfs / squashfs / f2fs users are moved to the kernel
 #                   zstd API, and CONFIG_CRYPTO_ZSTD=y. Toggle: ZSTD_DEV.
 #  2. ZRAM ACTIME   CONFIG_ZRAM_TRACK_ENTRY_ACTIME (upstream 6.8 a7a0350583ba), adapted
 #                   to this tree. arter97's idle/writeback code reads ac_time
@@ -107,7 +107,19 @@ jobs:
            "$S/include/linux/zstd_errors.h" include/linux/
         rm -rf zstd_tmp
 
-        python3 - <<'PY'
+        # Files still on the old 1.3-era API: every ZSTD_ name of the old library starts
+        # with one of these words (ZSTD_BTRFS_*, ZSTD_COMPRESSION and ZSTD_error_* are not
+        # API names). In this tree that is crypto/zstd.c (what zram uses), fs/btrfs/zstd.c,
+        # fs/squashfs/zstd_wrapper.c and fs/f2fs/compress.c. The list is not hard-coded:
+        # the script below converts whatever this grep finds, and stops the build on a file
+        # whose calls have a shape its rules do not cover.
+        old_api_files() {
+          grep -rIlE '\bZSTD_(CCtx|DCtx|CStream|DStream|inBuffer|outBuffer|parameters|init|compress|decompress|reset|flush|end|get|is|max|min)[A-Za-z0-9_]*' \
+            --include='*.c' --include='*.h' --include='*.S' \
+            --exclude-dir=zstd_tmp --exclude-dir=.git --exclude-dir=out . \
+            | grep -vE '^\./(lib/zstd/|include/linux/zstd)' || true
+        }
+        OLD_API_USERS="$(old_api_files)" python3 - <<'PY'
         #!/usr/bin/env python3
         # Adapt an upstream zstd (dev branch) import to this 4.14 tree. Run from the kernel root,
         # after `make -C contrib/linux-kernel libzstd` output has been copied into lib/zstd and
@@ -122,8 +134,9 @@ jobs:
         #      the asm-generic variant this tree has provides the same helpers, so a small
         #      forwarding header on lib/zstd's include path is enough;
         #   4) the `fallthrough` attribute macro (<linux/compiler_attributes.h>, 5.4+);
-        #   5) the three in-tree users of the old 1.3-era API: crypto/zstd.c (what zram uses),
-        #      fs/btrfs/zstd.c and fs/squashfs/zstd_wrapper.c.
+        #   5) the in-tree users of the old 1.3-era API: crypto/zstd.c (what zram uses),
+        #      fs/btrfs/zstd.c, fs/squashfs/zstd_wrapper.c, fs/f2fs/compress.c. The step that
+        #      runs this script finds them with a grep and passes them in OLD_API_USERS.
         import os
         import re
         import sys
@@ -283,9 +296,13 @@ jobs:
             print("[zstd-dev] lib/zstd/Makefile: compat include path + force-include added")
 
         # ---------- 3) users of the old API ----------
-        # The three files keep their structure; only what reaches into the library changes.
+        # These files keep their structure; only what reaches into the library changes.
         # The upstream names become the names the kernel exports since 5.17, as whole words, so
         # log strings are renamed as well, which keeps the leftover check simple.
+        # Which files they are is not listed here: the shell step greps the tree for old-API
+        # names and hands the list over in OLD_API_USERS, so a user this script has never
+        # seen is converted too - or, if its calls have a shape the rules do not cover,
+        # reported and the build stopped before anything broken is compiled.
         RENAMES = [
             (r"\bZSTD_CCtx\b", "zstd_cctx"),
             (r"\bZSTD_DCtx\b", "zstd_dctx"),
@@ -332,7 +349,8 @@ jobs:
             (r"(zstd_(?:cctx|cstream)_workspace_bound)\(\s*(params\.cParams)", r"\1(&\2"),
         ]
         ALLOWED = ("ZSTD_BTRFS_", "ZSTD_error_", "ZSTD_COMPRESSION")
-        for p in ("crypto/zstd.c", "fs/btrfs/zstd.c", "fs/squashfs/zstd_wrapper.c"):
+        users = sorted(set(os.environ.get("OLD_API_USERS", "").split()))
+        for p in users:
             if not os.path.exists(p):
                 continue
             s = orig = rd(p)
@@ -343,13 +361,16 @@ jobs:
             left = sorted(set(t for t in re.findall(r"\bZSTD_[A-Za-z0-9_]+", s)
                               if t not in local and not t.startswith(ALLOWED)))
             if left:
-                die("%s: still references the old zstd API: %s" % (p, ", ".join(left)))
+                die("%s: still references the old zstd API: %s - its calls have a shape the "
+                    "conversion rules do not cover" % (p, ", ".join(left)))
             if s != orig:
                 wr(p, s)
                 print("[zstd-dev] %s: moved to the kernel zstd API" % p)
+        if not users:
+            print("[zstd-dev] no file in this tree uses the old zstd API")
 
-        for p, need in (("crypto/zstd.c", "zstd_compress_cctx("), ("fs/btrfs/zstd.c", "zstd_compress_stream("),
-                        ("fs/squashfs/zstd_wrapper.c", "zstd_decompress_stream(")):
+        # what zram goes through has to be converted, whatever the grep found
+        for p, need in (("crypto/zstd.c", "zstd_compress_cctx("),):
             if os.path.exists(p) and need not in rd(p):
                 die("%s: expected a call %s after the conversion" % (p, need[:-1]))
 
@@ -357,13 +378,8 @@ jobs:
 
         PY
 
-        # Nothing else in the tree may still use the old 1.3-era API: every ZSTD_ name of
-        # the old library starts with one of these words (ZSTD_BTRFS_*, ZSTD_COMPRESSION
-        # and ZSTD_error_* are not API names)
-        OTHER="$(grep -rIlE '\bZSTD_(CCtx|DCtx|CStream|DStream|inBuffer|outBuffer|parameters|init|compress|decompress|reset|flush|end|get|is|max|min)[A-Za-z0-9_]*' \
-          --include='*.c' --include='*.h' --include='*.S' \
-          --exclude-dir=zstd_tmp --exclude-dir=.git --exclude-dir=out . \
-          | grep -vE '^\./(lib/zstd/|include/linux/zstd)' || true)"
+        # and afterwards nothing may be left
+        OTHER="$(old_api_files)"
         if [ -n "$OTHER" ]; then
           echo "These files still use the old zstd API:"
           echo "$OTHER"
