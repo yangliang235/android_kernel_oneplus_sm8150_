@@ -32,6 +32,15 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   init_net-only netfilter hooks, late_initcall, softirq guards).
 #  5. conservative  already CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y in blu_spark_defconfig;
 #                   it is verified after configuration.
+#  6. stock tree    blu_spark_defconfig enables two things that cannot be built in this
+#                   tree as it is: SMACK (switched off here - the tree's socket security
+#                   field is SELinux's own structure, so SMACK's socket hooks do not
+#                   compile) and upstream code with variable-length arrays such as
+#                   fs/ntfs/aops.c, which the author's -Werror=vla rejects. On top of
+#                   that, Ubuntu's GCC 11 turns some warnings into errors that the
+#                   author's GCC 11.1.0 only reports. Everything this workflow adds is
+#                   still compiled first with the tree's strict flags; the full build
+#                   then runs with those rules relaxed to warnings.
 #
 # NoMount is not integrated.
 # ============================================================================
@@ -1125,6 +1134,14 @@ jobs:
         fi
         # unquoted on purpose: word splitting turns $OPTS into one argument per line
         printf '%s\n' $OPTS >> out/.config
+
+        # blu_spark_defconfig enables SMACK besides SELinux. In this tree sk_security is
+        # not a void pointer for whichever LSM claims it first: struct sock carries SELinux's
+        # own structure (include/net/sock.h: "struct sk_security_struct sk_security[1]"), so
+        # SMACK's socket hooks cannot be compiled at all (security/smack/smack_lsm.c:
+        # "assignment to expression with array type"). OxygenOS uses SELinux, which stays
+        # on; SMACK is switched off.
+        printf '%s\n' "# CONFIG_SECURITY_SMACK is not set" >> out/.config
         make $KERNEL_CMDLINE olddefconfig CC="ccache aarch64-linux-gnu-gcc"
 
         REQ="
@@ -1145,10 +1162,14 @@ jobs:
           echo "These options did not make it into the configuration:$MISSING"
           exit 1
         fi
+        if ! grep -q '^# CONFIG_SECURITY_SMACK is not set$' out/.config; then
+          echo "CONFIG_SECURITY_SMACK is still enabled after olddefconfig - something selects it?"
+          exit 1
+        fi
 
         echo ""
         echo "== effective configuration"
-        grep -E "^CONFIG_(ZRAM|ZRAM_WRITEBACK|ZRAM_TRACK_ENTRY_ACTIME|ZRAM_MEMORY_TRACKING|REKERNEL|REKERNEL_NETWORK|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|ZSTD_COMMON|INCREASE_MAXIMUM_SWAPPINESS|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_DEFAULT_GOV_[A-Z]+|USER_NS|KALLSYMS_ALL|LOCALVERSION)=" out/.config || true
+        grep -E "^CONFIG_(ZRAM|ZRAM_WRITEBACK|ZRAM_TRACK_ENTRY_ACTIME|ZRAM_MEMORY_TRACKING|REKERNEL|REKERNEL_NETWORK|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|ZSTD_COMMON|INCREASE_MAXIMUM_SWAPPINESS|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_DEFAULT_GOV_[A-Z]+|USER_NS|KALLSYMS_ALL|SECURITY_SELINUX|DEFAULT_SECURITY|LOCALVERSION)=" out/.config || true
         if [ "$ZSTD_DEV" = "1" ]; then
           echo "zstd: $(grep -E 'define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) ' include/linux/zstd_lib.h | awk '{print $3}' | tr '\n' '.') (upstream dev)"
         else
@@ -1166,10 +1187,107 @@ jobs:
         fi
         make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" $TARGETS
 
+    - name: Relax the author's warning policy for the stock tree
+      run: |
+        # The previous step compiled everything this workflow adds with the tree's own strict
+        # flags. The rest of the tree, in the shape blu_spark_defconfig enables it, does not
+        # pass them:
+        #  - the author's -Werror=vla rejects upstream code with variable-length arrays that
+        #    his own configuration never compiles (fs/ntfs/aops.c, for a start);
+        #  - Ubuntu's GCC 11 turns some warnings into errors that the author's GCC 11.1.0 only
+        #    reports (incompatible pointer types and the like).
+        # Which warnings those are is read off the compiler instead of being assumed: -###
+        # shows the options the driver adds by itself. implicit-function-declaration is left
+        # alone, the tree asks for that one itself.
+        # Both rules are demoted to warnings by two lines in the top Makefile, placed right
+        # after the author's own flag. The warnings are still printed; nothing is hidden.
+        set -eu
+        TMP=$(mktemp -d)
+        echo 'int main(void) { return 0; }' > "$TMP/w.c"
+        PROMOTED="$(aarch64-linux-gnu-gcc -### -c "$TMP/w.c" 2>&1 \
+          | tr ' ' '\n' | grep -E '^-Werror=[a-z-]+$' | sed 's/^-Werror=//' \
+          | grep -vx 'implicit-function-declaration' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true)"
+        rm -rf "$TMP"
+        # and the ones Debian and Ubuntu are known to add for their 64-bit time_t transition,
+        # in case a compiler adds them somewhere -### does not show: -Wno-error= for a warning
+        # that is not an error does nothing
+        KNOWN="implicit-int int-conversion incompatible-pointer-types discarded-qualifiers"
+        RELAX="-Wno-error=vla"
+        for w in $PROMOTED $KNOWN; do
+          case " $RELAX " in
+            *" -Wno-error=$w "*) ;;
+            *) RELAX="$RELAX -Wno-error=$w" ;;
+          esac
+        done
+        echo "warnings this compiler makes errors by default: ${PROMOTED:-none}"
+        echo "the full build runs with: $RELAX"
+
+        RELAX="$RELAX" python3 - <<'PY'
+        #!/usr/bin/env python3
+        # Put the relaxed warning policy of the full build into the top Makefile, directly
+        # behind the author's own -Werror=vla, so that it comes later on every compiler
+        # command line. Run from the kernel root, after the early compile, with the options
+        # to add in RELAX.
+        import os
+        import re
+        import sys
+
+        MARK = "# [workflow] warning policy of the full build"
+        ANCHOR = r"^KBUILD_CFLAGS[ \t]+\+= -mcpu=cortex-a76\.cortex-a55\+crc\+crypto -Werror=vla$"
+
+
+        def die(msg):
+            sys.exit("[warn-policy] FAIL: " + msg)
+
+
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+
+
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+
+
+        relax = os.environ.get("RELAX", "").split()
+        if not relax or any(not w.startswith("-Wno-error=") for w in relax):
+            die("RELAX must list -Wno-error=... options, got %r" % relax)
+        s = rd("Makefile")
+        if MARK in s:
+            print("[warn-policy] already in the top Makefile")
+        else:
+            if len(re.findall(ANCHOR, s, re.M)) != 1:
+                die("top Makefile: the author's -Werror=vla line was not found exactly once")
+            block = (
+                "\n" + MARK + ". The stock code that blu_spark_defconfig enables does not\n"
+                "# pass the author's flags; what the workflow adds was already compiled with\n"
+                "# them. The warnings stay on, they only stop being errors.\n"
+                "KBUILD_CFLAGS += " + " ".join(relax) + "\n"
+                "HOSTCFLAGS += " + " ".join(relax) + "\n")
+            wr("Makefile", re.sub(ANCHOR, lambda m: m.group(0) + block, s, count=1, flags=re.M))
+            print("[warn-policy] top Makefile, right after the author's flag: " + " ".join(relax))
+
+        # and it has to sit behind -Werror=vla: the last word on a command line is the one
+        # the compiler goes by
+        s = rd("Makefile")
+        added = re.search(r"^KBUILD_CFLAGS \+= (.*)$", s[s.find(MARK):], re.M)
+        if not added or added.group(1).split() != relax or \
+                s.find("-Werror=vla") > s.find(MARK) or s.find("-Werror=vla") < 0:
+            die("the relaxed flags are not behind the author's -Werror=vla in the top Makefile")
+        print("[warn-policy] OK: the full build demotes " + " ".join(relax) + " to warnings")
+        PY
+
+        echo ""
+        echo "the top Makefile now reads:"
+        grep -n -B1 -A6 'warning policy of the full build' Makefile
+
     - name: Build Kernel & Package Zip
       run: |
         set -eu
-        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" -j$(nproc --all)
+        # -k: if something still fails, make works through everything else it can, so one
+        # log shows every failing file instead of only the first ones
+        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" -k -j$(nproc --all)
         ls -la out/arch/arm64/boot/Image
         echo "kernel release: $(cat out/include/generated/utsrelease.h)"
 
