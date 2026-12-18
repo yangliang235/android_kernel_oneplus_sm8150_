@@ -6,6 +6,10 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 # Source   : yangliang235/android_kernel_oneplus_sm8150_ (fork of arter97's
 #            android_kernel_oneplus_sm8150), master (4.14.233, r71)
 # Defconfig: blu_spark_defconfig
+# Toolchain: GCC 11, the compiler the kernel's author builds this tree with (his is
+#            11.1.0; this uses the 11.4.0 cross compilers of Ubuntu 22.04) with GNU ld.
+#            Not clang: with clang-14 the tree's own stack-protector test in
+#            prepare-compiler-check does not pass.
 #
 # Everything below is applied at build time; nothing is committed to the kernel tree.
 #
@@ -41,17 +45,17 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_NOHASHDIR: "true"
       CCACHE_MAXSIZE: "2G"
       CCACHE_HARDLINK: "true"
       KERNEL_DEFCONFIG: "blu_spark_defconfig"
-      # This tree's Makefile predates LLVM=1 support (it forces GNU as and passes clang
-      # --target/--gcc-toolchain itself), so the compiler and linker are passed explicitly
-      # on every make command line (CC="ccache clang-14", LD=ld.lld-14).
-      KERNEL_CMDLINE: "ARCH=arm64 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- LD=ld.lld-14 O=out"
+      # Kbuild picks gcc, ld, ar, ... of CROSS_COMPILE by itself; only the C compiler is
+      # named on each make command line, to put ccache in front of it
+      # (CC="ccache aarch64-linux-gnu-gcc"). CROSS_COMPILE_ARM32 is for the 32-bit vDSO.
+      KERNEL_CMDLINE: "ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- O=out"
       # "1": replace lib/zstd with upstream zstd dev and enable CONFIG_CRYPTO_ZSTD.
       # "0": keep the stock 4.14 zstd (useful to tell a zstd problem apart from the rest).
       ZSTD_DEV: "1"
@@ -79,13 +83,34 @@ jobs:
 
     - name: Install dependencies
       run: |
+        # gcc-aarch64-linux-gnu / gcc-arm-linux-gnueabi are GCC 11 on this runner image
         sudo apt-get update -y
         sudo apt install gcc-aarch64-linux-gnu -y
         sudo apt install gcc-arm-linux-gnueabi -y
-        sudo apt install clang-14 lld-14 llvm-14 -y
         sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip -y
         git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
         rm -rf AnyKernel3/.git
+
+    - name: Check the toolchain the way the kernel will use it
+      run: |
+        # The kernel's Makefile tests the compiler by compiling an empty file with the real
+        # flags and hides everything that test prints (prepare-compiler-check). This is the
+        # same test with the output visible, so a toolchain problem shows its cause instead
+        # of "not supported by compiler".
+        set -eu
+        ccache --version | head -1
+        aarch64-linux-gnu-gcc --version | head -1
+        aarch64-linux-gnu-ld --version | head -1
+        arm-linux-gnueabi-gcc --version | head -1
+        TMP=$(mktemp -d)
+        echo 'int foo(void) { char buf[64]; return buf[0]; }' > "$TMP/t.c"
+        # -fstack-protector-strong: what prepare-compiler-check tests; the other two are
+        # flags this tree adds unconditionally
+        ccache aarch64-linux-gnu-gcc -Werror -fstack-protector-strong \
+          -mcpu=cortex-a76.cortex-a55+crc+crypto --param=max-inline-insns-auto=1000 \
+          -c "$TMP/t.c" -o "$TMP/t.o"
+        rm -rf "$TMP"
+        echo "toolchain OK"
 
     # ===== 1. zstd dev =====
     - name: Import upstream zstd (dev) into lib/zstd
@@ -987,7 +1012,7 @@ jobs:
     - name: Configure kernel
       run: |
         set -eu
-        make $KERNEL_CMDLINE $KERNEL_DEFCONFIG CC="ccache clang-14"
+        make $KERNEL_CMDLINE $KERNEL_DEFCONFIG CC="ccache aarch64-linux-gnu-gcc"
 
         # Appended to out/.config directly: the last assignment wins, so options
         # that blu_spark_defconfig leaves out or turns off are forced on here.
@@ -1018,7 +1043,7 @@ jobs:
         fi
         # unquoted on purpose: word splitting turns $OPTS into one argument per line
         printf '%s\n' $OPTS >> out/.config
-        make $KERNEL_CMDLINE olddefconfig CC="ccache clang-14"
+        make $KERNEL_CMDLINE olddefconfig CC="ccache aarch64-linux-gnu-gcc"
 
         REQ="
         CONFIG_ZRAM CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
@@ -1057,12 +1082,12 @@ jobs:
         if [ "$ZSTD_DEV" = "1" ]; then
           TARGETS="lib/zstd/ crypto/zstd.o $TARGETS"
         fi
-        make $KERNEL_CMDLINE CC="ccache clang-14" $TARGETS
+        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" $TARGETS
 
     - name: Build Kernel & Package Zip
       run: |
         set -eu
-        make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
+        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" -j$(nproc --all)
         ls -la out/arch/arm64/boot/Image
         echo "kernel release: $(cat out/include/generated/utsrelease.h)"
 
