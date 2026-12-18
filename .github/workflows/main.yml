@@ -15,6 +15,10 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #
 # Everything below is applied at build time; nothing is committed to the kernel tree.
 #
+# If a make step fails, "Report build errors" collects what the compiler and make complained
+# about into the run summary and into annotations, which can be read from outside without
+# signing in (the log itself cannot).
+#
 #  1. zstd dev      upstream zstd dev branch replaces lib/zstd, through zstd's own
 #                   contrib/linux-kernel import. crypto/zstd.c (the algorithm zram
 #                   uses) and the btrfs / squashfs / f2fs users are moved to the kernel
@@ -56,7 +60,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_NOHASHDIR: "true"
@@ -1177,15 +1181,17 @@ jobs:
         fi
 
     - name: Early compile of the patched code
+      shell: bash
       run: |
         # Only the objects touched by the steps above: a problem in them shows up
         # here, in a few hundred lines of log, instead of in the middle of the
-        # full build.
+        # full build. The log is kept for the "Report build errors" step.
         TARGETS="drivers/block/zram/ drivers/android/ drivers/rekernel/ kernel/signal.o kernel/sysctl.o mm/vmscan.o"
         if [ "$ZSTD_DEV" = "1" ]; then
           TARGETS="lib/zstd/ crypto/zstd.o $TARGETS"
         fi
-        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" $TARGETS
+        # shell: bash runs with pipefail, so the step ends with make's exit status
+        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" $TARGETS 2>&1 | tee early.log
 
     - name: Relax the author's warning policy for the stock tree
       run: |
@@ -1283,11 +1289,14 @@ jobs:
         grep -n -B1 -A6 'warning policy of the full build' Makefile
 
     - name: Build Kernel & Package Zip
+      shell: bash
       run: |
         set -eu
         # -k: if something still fails, make works through everything else it can, so one
         # log shows every failing file instead of only the first ones
-        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" -k -j$(nproc --all)
+        # shell: bash runs with pipefail, so the step ends with make's exit status; the log
+        # is kept for the "Report build errors" step
+        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" -k -j$(nproc --all) 2>&1 | tee build.log
         ls -la out/arch/arm64/boot/Image
         echo "kernel release: $(cat out/include/generated/utsrelease.h)"
 
@@ -1335,6 +1344,148 @@ jobs:
         ZIP="OP7-OOS10-kernel-APatchReady$(date +%Y%m%d).zip"
         ( cd AnyKernel3 && zip -r9 "../$ZIP" * -x README.md )
         ls -la "$ZIP"
+
+    - name: Report build errors
+      if: failure()
+      run: |
+        # A make step failed. Its log is thousands of lines long, so the compiler's, the
+        # linker's and make's complaints are pulled out of it here: they stand at the end of
+        # this log and in the run summary, and they are published as annotations - the one
+        # part of a run that can be read from outside without signing in.
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # After a failed build step: turn its log into one short list of what the compiler, the linker
+        # and make complained about. Run from the kernel root, with the logs of the make steps next to
+        # it (early.log, build.log). The list is printed, written to the run summary, and published as
+        # annotations: annotations are the only part of a run that can be read from outside without
+        # signing in, so the errors do not have to be copied out of the log by hand.
+        import os
+        import re
+        import sys
+
+        LOGS = ("build.log", "early.log")
+        # GitHub keeps, per step, at most 10 error and 10 warning annotations, and a message is at
+        # most 4096 characters long. Notices have no documented limit; they take what is left.
+        MAX_CHUNK = 3600
+        ERROR_NOTES = 10
+        WARN_NOTES = 10
+        NOTICE_NOTES = 20
+        MAX_SUMMARY = 200000
+        CONTEXT_AFTER = 8
+        MAX_TARGETS = 200
+
+        DIAG = re.compile(
+            r"(?:^|\s)(?:fatal )?error: "      # gcc, the linker, python, ...
+            r"|undefined reference to"         # the linker
+            r"|cannot find -l"                 # the linker
+            r"|No rule to make target"         # make
+            r"|^Cannot use CONFIG_")           # the kernel's own configure checks
+        MAKE_FAIL = re.compile(r"^\s*make(?:\[\d+\])?: \*\*\* \[.*\] Error \d+\s*$")
+        # gcc names the function in the line before the error: "file.c: In function 'name':"
+        HEAD = re.compile(r"^(?:\S+: )?In function |^(?:\S+: )?In file included from ")
+        # a line kbuild prints before it runs a tool; the block of one error ends there
+        KBUILD = re.compile(r"^\s*[A-Z]{2,10}\s{2,}\S")
+
+
+        def rd(p):
+            # universal newlines: whatever the log uses becomes "\n"
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+
+
+        def emit(s):
+            # UTF-8 whatever the console of the moment is
+            sys.stdout.buffer.write(s.encode("utf-8", "replace"))
+            sys.stdout.buffer.flush()
+
+
+        def esc(s):
+            return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+        def note(level, title, msg):
+            title = esc(title).replace(":", "%3A").replace(",", "%2C")
+            emit("::%s title=%s::%s\n" % (level, title[:255], esc(msg)))
+
+
+        log = next((p for p in LOGS if os.path.exists(p) and os.path.getsize(p) > 0), None)
+        if log is None:
+            print("[build-errors] none of %s exists: no make step has run in this job" % ", ".join(LOGS))
+            sys.exit(0)
+
+        lines = rd(log).split("\n")
+        blocks, seen, targets = [], set(), []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if MAKE_FAIL.match(line):
+                if line not in targets:
+                    targets.append(line)
+            elif DIAG.search(line):
+                start = i - 1 if i > 0 and HEAD.match(lines[i - 1]) else i
+                block = lines[start:i + 1]
+                for l in lines[i + 1:i + 1 + CONTEXT_AFTER]:
+                    # the "In function" line below belongs to the next error, not to this one
+                    if KBUILD.match(l) or HEAD.match(l) or DIAG.search(l) or MAKE_FAIL.match(l):
+                        break
+                    block.append(l)
+                key = (lines[start], line)
+                if key not in seen:
+                    seen.add(key)
+                    blocks.append("\n".join(block).rstrip())
+            i += 1
+
+        out = ["build errors, from %s: %d diagnostic(s), %d failed make target(s)"
+               % (log, len(blocks), len(targets)), ""]
+        if blocks:
+            for n, b in enumerate(blocks, 1):
+                out += ["[%d]" % n, b, ""]
+        else:
+            out += ["nothing in the log matches a compiler or make error; the end of the log:",
+                    *lines[-60:], ""]
+        if targets:
+            out += ["failed make targets:"]
+            out += targets[:MAX_TARGETS]
+            if len(targets) > MAX_TARGETS:
+                out.append("... and %d more" % (len(targets) - MAX_TARGETS))
+        text = "\n".join(out).rstrip() + "\n"
+
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8", newline="\n") as f:
+                f.write("```\n" + text[:MAX_SUMMARY] + "```\n")
+        emit(text)
+
+        pieces = []
+        for l in text.split("\n"):
+            while len(l) > MAX_CHUNK:
+                pieces.append(l[:MAX_CHUNK])
+                l = l[MAX_CHUNK:]
+            pieces.append(l)
+        chunks, cur = [], ""
+        for l in pieces:
+            if cur and len(cur) + 1 + len(l) > MAX_CHUNK:
+                chunks.append(cur)
+                cur = l
+            else:
+                cur = l if not cur else cur + "\n" + l
+        if cur:
+            chunks.append(cur)
+        for i, c in enumerate(chunks):
+            title = "build errors %d/%d (%s)" % (i + 1, len(chunks), log)
+            if i < ERROR_NOTES:
+                note("error", title, c)
+            elif i < ERROR_NOTES + WARN_NOTES:
+                note("warning", title, c)
+            elif i < ERROR_NOTES + WARN_NOTES + NOTICE_NOTES:
+                note("notice", title, c)
+            else:
+                note("notice", "build errors: only the first part is published as annotations",
+                     "%d more part(s) are in the run summary and in the log of the step "
+                     "\"Report build errors\"" % (len(chunks) - i))
+                break
+
+        PY
 
     - name: Upload Kernel Zip
       uses: actions/upload-artifact@v4
