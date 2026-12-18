@@ -9,7 +9,9 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 # Toolchain: GCC 11, the compiler the kernel's author builds this tree with (his is
 #            11.1.0; this uses the 11.4.0 cross compilers of Ubuntu 22.04) with GNU ld.
 #            Not clang: with clang-14 the tree's own stack-protector test in
-#            prepare-compiler-check does not pass.
+#            prepare-compiler-check does not pass. The top Makefile forces the author's
+#            own toolchain prefix (override CROSS_COMPILE := /home/arter97/...); that
+#            override is removed at build time so that the command line decides.
 #
 # Everything below is applied at build time; nothing is committed to the kernel tree.
 #
@@ -90,6 +92,32 @@ jobs:
         sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip -y
         git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
         rm -rf AnyKernel3/.git
+
+    - name: Use this build's cross tools instead of the author's
+      run: |
+        # The top Makefile of this tree forces the author's toolchain:
+        #   override CROSS_COMPILE := /home/arter97/arm64-gcc/bin/aarch64-elf-
+        #   override CROSS_COMPILE_ARM32 := /home/arter97/arm32-gcc/bin/arm-eabi-
+        # "override" outranks the make command line, so without this step every tool
+        # except CC (LD, AS, AR, NM, OBJCOPY, ...) is looked up under /home/arter97 and
+        # is not found. Dropping the word leaves the author's prefix as the default and
+        # lets the command line choose.
+        set -eu
+        sed -i -E 's/^override[[:space:]]+(CROSS_COMPILE(_ARM32)?)[[:space:]]*:=/\1 :=/' Makefile
+        if grep -n '^override[[:space:]]*CROSS_COMPILE' Makefile; then
+          echo "The author's toolchain prefix is still forced in the top Makefile"
+          exit 1
+        fi
+        echo "left as the author set it (should be ARCH only):"
+        grep -n '^override' Makefile || true
+
+        # and the tools that the command line names have to be installed
+        PREFIX="$(printf '%s\n' $KERNEL_CMDLINE | sed -n 's/^CROSS_COMPILE=//p')"
+        [ -n "$PREFIX" ] || { echo "KERNEL_CMDLINE does not name a CROSS_COMPILE"; exit 1; }
+        for t in gcc ld as ar nm objcopy objdump strip; do
+          command -v "${PREFIX}${t}" > /dev/null || { echo "${PREFIX}${t} is not installed"; exit 1; }
+        done
+        echo "cross tools found: ${PREFIX}{gcc,ld,as,ar,nm,objcopy,objdump,strip}"
 
     - name: Check the toolchain the way the kernel will use it
       run: |
@@ -221,11 +249,13 @@ jobs:
 
         # <linux/limits.h> as the kernel has it since 4.15. It includes the uapi header it was
         # split off from, so code that includes <linux/limits.h> for PATH_MAX & co keeps working
-        # now that the name resolves to this file. The kernel.h of this tree still defines the
-        # *_MAX/_MIN block that 4.15 moved here; it is repeated with the very same definitions,
-        # under one #ifndef, so an object that sees both headers gets no redefinition. The guard
-        # is deliberately not mainline's _LINUX_LIMITS_H: this tree's uapi/linux/limits.h still
-        # uses that name, and a file that had already included it would skip this one.
+        # now that the name resolves to this file (the uapi fs.h of this tree does exactly that).
+        # The kernel.h of this tree still carries the whole block that 4.15 moved here, from
+        # USHRT_MAX to S64_MIN. Every name is therefore defined only if it is not defined yet,
+        # and with kernel.h's very spelling: GCC reports a redefinition even when only the
+        # whitespace inside the macro differs. The guard is deliberately not mainline's
+        # _LINUX_LIMITS_H: this tree's uapi/linux/limits.h still uses that name, and a file that
+        # had already included it would skip this one.
         if not os.path.exists("include/linux/limits.h"):
             wr("include/linux/limits.h", """\
         /* SPDX-License-Identifier: GPL-2.0 */
@@ -237,35 +267,87 @@ jobs:
         #include <uapi/linux/limits.h>
         #include <linux/types.h>
 
+        #ifndef SIZE_MAX
         #define SIZE_MAX\t(~(size_t)0)
+        #endif
+        #ifndef SSIZE_MAX
         #define SSIZE_MAX\t((ssize_t)(SIZE_MAX >> 1))
+        #endif
+        #ifndef PHYS_ADDR_MAX
         #define PHYS_ADDR_MAX\t(~(phys_addr_t)0)
+        #endif
 
+        #ifndef U8_MAX
         #define U8_MAX\t\t((u8)~0U)
-        #define S8_MAX\t\t((s8)(U8_MAX >> 1))
+        #endif
+        #ifndef S8_MAX
+        #define S8_MAX\t\t((s8)(U8_MAX>>1))
+        #endif
+        #ifndef S8_MIN
         #define S8_MIN\t\t((s8)(-S8_MAX - 1))
+        #endif
+        #ifndef U16_MAX
         #define U16_MAX\t\t((u16)~0U)
-        #define S16_MAX\t\t((s16)(U16_MAX >> 1))
+        #endif
+        #ifndef S16_MAX
+        #define S16_MAX\t\t((s16)(U16_MAX>>1))
+        #endif
+        #ifndef S16_MIN
         #define S16_MIN\t\t((s16)(-S16_MAX - 1))
+        #endif
+        #ifndef U32_MAX
         #define U32_MAX\t\t((u32)~0U)
-        #define S32_MAX\t\t((s32)(U32_MAX >> 1))
+        #endif
+        #ifndef S32_MAX
+        #define S32_MAX\t\t((s32)(U32_MAX>>1))
+        #endif
+        #ifndef S32_MIN
         #define S32_MIN\t\t((s32)(-S32_MAX - 1))
+        #endif
+        #ifndef U64_MAX
         #define U64_MAX\t\t((u64)~0ULL)
-        #define S64_MAX\t\t((s64)(U64_MAX >> 1))
+        #endif
+        #ifndef S64_MAX
+        #define S64_MAX\t\t((s64)(U64_MAX>>1))
+        #endif
+        #ifndef S64_MIN
         #define S64_MIN\t\t((s64)(-S64_MAX - 1))
+        #endif
 
-        #ifndef INT_MAX
+        #ifndef USHRT_MAX
         #define USHRT_MAX\t((u16)(~0U))
+        #endif
+        #ifndef SHRT_MAX
         #define SHRT_MAX\t((s16)(USHRT_MAX>>1))
+        #endif
+        #ifndef SHRT_MIN
         #define SHRT_MIN\t((s16)(-SHRT_MAX - 1))
+        #endif
+        #ifndef INT_MAX
         #define INT_MAX\t\t((int)(~0U>>1))
+        #endif
+        #ifndef INT_MIN
         #define INT_MIN\t\t(-INT_MAX - 1)
+        #endif
+        #ifndef UINT_MAX
         #define UINT_MAX\t(~0U)
+        #endif
+        #ifndef LONG_MAX
         #define LONG_MAX\t((long)(~0UL>>1))
+        #endif
+        #ifndef LONG_MIN
         #define LONG_MIN\t(-LONG_MAX - 1)
+        #endif
+        #ifndef ULONG_MAX
         #define ULONG_MAX\t(~0UL)
+        #endif
+        #ifndef LLONG_MAX
         #define LLONG_MAX\t((long long)(~0ULL>>1))
+        #endif
+        #ifndef LLONG_MIN
         #define LLONG_MIN\t(-LLONG_MAX - 1)
+        #endif
+        #ifndef ULLONG_MAX
         #define ULLONG_MAX\t(~0ULL)
         #endif
 
