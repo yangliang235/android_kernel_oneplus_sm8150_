@@ -51,12 +51,15 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   strict flags; the full build then runs with those rules relaxed to
 #                   warnings.
 #  7. kallsyms       CONFIG_KALLSYMS_ALL=y makes scripts/kallsyms list every symbol of
-#                   vmlinux. Weak references that nothing defines are listed by nm with
-#                   the address 0, and 4.14's kallsyms keeps them: with
-#                   CONFIG_KALLSYMS_BASE_RELATIVE=y they become the base of the symbol
-#                   table and the link of vmlinux stops ("relative symbol value ... out of
-#                   range in relative mode"). scripts/link-vmlinux.sh is changed to hand
-#                   kallsyms the defined symbols only (nm --defined-only).
+#                   vmlinux, not only the ones in the text. The linker lists symbols that
+#                   lie below _text (0xffffff8010080000 in this tree), and 4.14's kallsyms
+#                   keeps them: with CONFIG_KALLSYMS_BASE_RELATIVE=y the lowest of them
+#                   becomes the base of the symbol table, _text is more than 4 GB above it,
+#                   and the link of vmlinux stops ("relative symbol value ... out of range
+#                   in relative mode"). scripts/link-vmlinux.sh is changed to hand kallsyms
+#                   only the symbols that are defined somewhere and lie at _text or above;
+#                   the listing it was handed is kept as out/kallsyms-input.txt, and the
+#                   build step prints what was left out and the sections it is in.
 #
 # NoMount is not integrated.
 # ============================================================================
@@ -358,7 +361,7 @@ jobs:
         #define UINT_MAX\t(~0U)
         #endif
         #ifndef LONG_MAX
-        #define LONG_MAX\t((long)(~0UL>>1))
+        #define LONG_MAX\t\t((long)(~0UL>>1))
         #endif
         #ifndef LONG_MIN
         #define LONG_MIN\t(-LONG_MAX - 1)
@@ -1121,18 +1124,21 @@ jobs:
         python3 - <<'PY'
         #!/usr/bin/env python3
         # CONFIG_KALLSYMS_ALL=y makes kallsyms list every symbol of vmlinux, not only the ones in the
-        # text. What scripts/link-vmlinux.sh hands to scripts/kallsyms is "nm -n" of the linked image,
-        # and that includes the references that nothing defines: a weak reference that stays
-        # unresolved is listed as 'w' or 'v' with the address 0. kallsyms of 4.14 only drops the
-        # undefined symbols of type 'U', so those go into the table - and with
-        # CONFIG_KALLSYMS_BASE_RELATIVE=y, whose table is written as offsets from the lowest address
-        # in it, that lowest address is then 0 instead of _text. The first real symbol, _text itself
-        # (0xffffff8010080000 in this tree), is then more than 4 GB above the base:
+        # text. scripts/link-vmlinux.sh hands scripts/kallsyms what "nm -n" prints for the linked
+        # image, and with CONFIG_KALLSYMS_BASE_RELATIVE=y the table is written as offsets from the
+        # lowest address in it - every symbol has to be within 4 GB above that lowest address. When
+        # the listing starts with something that lies below the kernel image (_text,
+        # 0xffffff8010080000 in this tree), that becomes the base and _text itself is out of reach:
         #   kallsyms failure: relative symbol value 0xffffff8010080000 out of range in relative mode
-        # and the link of vmlinux stops. Without --all-symbols the text filter drops them, which is
-        # why this only shows up with CONFIG_KALLSYMS_ALL=y.
+        # and the link of vmlinux stops. Without --all-symbols the text filter drops such symbols,
+        # which is why this only shows up with CONFIG_KALLSYMS_ALL=y.
         #
-        # The fix is nm's --defined-only: what is not defined anywhere has no place in the kernel.
+        # Two changes to what kallsyms is handed:
+        #  - nm's --defined-only: a weak reference that nothing defines is listed with the address 0;
+        #  - only what lies at _text or above: the kernel image starts at _text, so nothing below it
+        #    is a place in the kernel.
+        # The listing is kept as out/kallsyms-input.txt, so that it can be looked at afterwards
+        # (the build step prints its lowest lines; the report step does the same when kallsyms fails).
         # Run from the kernel root, before the first make.
         import os
         import subprocess
@@ -1140,9 +1146,16 @@ jobs:
 
         p = "scripts/link-vmlinux.sh"
         OLD = "\t${NM} -n ${1} | scripts/kallsyms ${kallsymopt} > ${afile}\n"
-        NEW = ("\t# [workflow] --defined-only: a weak reference that nothing defines is listed with\n"
-               "\t# the address 0 and would become the base of the base-relative symbol table\n"
-               "\t${NM} -n --defined-only ${1} | scripts/kallsyms ${kallsymopt} > ${afile}\n")
+        NEW = (
+            "\t# [workflow] The kernel image starts at _text. Whatever the linker lists below that is\n"
+            "\t# not a place in the kernel, and with --all-symbols it would become the base of the\n"
+            "\t# base-relative symbol table. The listing is kept next to the output, so that it can\n"
+            "\t# be looked at: the first line has to be _text.\n"
+            "\t${NM} -n --defined-only ${1} > kallsyms-input.txt\n"
+            "\ttext=$(awk '$3 == \"_text\" { print $1; exit }' kallsyms-input.txt)\n"
+            "\tawk -v text=\"${text:-0000000000000000}\" '$1 >= text' kallsyms-input.txt \\\n"
+            "\t\t| scripts/kallsyms ${kallsymopt} > ${afile}\n")
+        DONE = "--defined-only ${1} > kallsyms-input.txt"
 
 
         def die(msg):
@@ -1162,25 +1175,24 @@ jobs:
         if not os.path.exists(p):
             die(p + " is missing")
         s = rd(p)
-        done = "--defined-only ${1} | scripts/kallsyms ${kallsymopt} > ${afile}" in s
-        if done:
+        if DONE in s:
             print("[kallsyms] scripts/link-vmlinux.sh: already applied")
         else:
             if s.count(OLD) != 1:
                 die("%s: expected exactly one line \"${NM} -n ${1} | scripts/kallsyms ...\", found %d"
                     % (p, s.count(OLD)))
             wr(p, s.replace(OLD, NEW, 1))
-            print("[kallsyms] scripts/link-vmlinux.sh: kallsyms is handed the defined symbols only")
+            print("[kallsyms] scripts/link-vmlinux.sh: kallsyms is handed _text and everything above it")
 
         s = rd(p)
-        if s.count("--defined-only ${1} | scripts/kallsyms ${kallsymopt} > ${afile}") != 1 or \
-                s.count("| scripts/kallsyms ${kallsymopt}") != 1:
+        if s.count(DONE) != 1 or s.count("| scripts/kallsyms ${kallsymopt}") != 1 or \
+                "$1 >= text" not in s:
             die("the change is not in place exactly once")
         # and the shell has to be able to read it afterwards
         r = subprocess.run(["sh", "-n", p], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if r.returncode != 0:
             die("sh -n %s: %s" % (p, r.stderr.decode("utf-8", "replace").strip()))
-        print("[kallsyms] OK: weak references without a definition stay out of the kallsyms table")
+        print("[kallsyms] OK: kallsyms is handed the defined symbols from _text up")
 
         PY
 
@@ -1390,14 +1402,26 @@ jobs:
         ls -la out/arch/arm64/boot/Image
         echo "kernel release: $(cat out/include/generated/utsrelease.h)"
 
-        # What kallsyms was given, lowest addresses first: the first of these has to be
-        # _text (0xffffff8010080000 in this tree). Below that, the weak references that
-        # nothing defines; nm lists them with the address 0, and with CONFIG_KALLSYMS_ALL=y
-        # they would have become the base of the symbol table (see the kallsyms step).
-        # (sed and awk read nm's output to the end; with pipefail, head would cut nm short
-        # and the step would fail after a good build)
-        echo "lowest defined symbols of vmlinux:"
-        aarch64-linux-gnu-nm -n --defined-only out/vmlinux | sed -n '1,3p'
+        # What kallsyms was handed, lowest addresses first: the first line has to be _text
+        # (0xffffff8010080000 in this tree). Whatever is listed below it is not in the kernel
+        # image and was left out of kallsyms (see the kallsyms step); the weak references that
+        # nothing defines were left out as well.
+        # (sed and awk read the whole listing; with pipefail, head would cut it short and
+        # the step would fail after a good build)
+        echo "lowest symbols handed to kallsyms:"
+        sed -n '1,3p' out/kallsyms-input.txt
+        echo "defined symbols below _text, left out of kallsyms:"
+        awk '$3 == "_text" { exit } { print "  " $0 }' out/kallsyms-input.txt | sed -n '1,40p'
+        LOW="$(awk '$3 == "_text" { exit } { print $3 }' out/kallsyms-input.txt | sed -n '1,40p')"
+        if [ -n "$LOW" ]; then
+          echo "the sections they are in (readelf: value size type bind visibility index name):"
+          aarch64-linux-gnu-readelf -sW out/vmlinux \
+            | awk -v low="$LOW" 'BEGIN { n = split(low, a, "\n"); for (i = 1; i <= n; i++) w[a[i]] = 1 }
+                                 $8 in w { print "  " $0 }'
+          echo "sections of vmlinux that do not lie at a kernel address:"
+          aarch64-linux-gnu-readelf -SW out/vmlinux \
+            | awk '$4 ~ /^[0-9a-f]{16}$/ && $4 !~ /^ffffff/ { print "  " $0 }'
+        fi
         echo "weak references without a definition (left out of kallsyms):"
         aarch64-linux-gnu-nm -n out/vmlinux \
           | awk '$1 == "0000000000000000" && ($2 == "w" || $2 == "v") {
@@ -1405,6 +1429,7 @@ jobs:
                    if (total <= 20) print "  " $0
                  }
                  END { if (!total) print "  none" }'
+        rm -f out/kallsyms-input.txt
 
         cp out/arch/arm64/boot/Image AnyKernel3/
         printf '%s\n' \
@@ -1463,13 +1488,20 @@ jobs:
         # are mixed with each other, and the flags they were compiled with are not in it.
         # So every object whose compile failed is compiled once more, one at a time, with
         # the command line shown (make V=1); those logs go into the report as well.
+        #
+        # When the vmlinux link fails, scripts/link-vmlinux.sh has deleted its intermediate
+        # files; what survives is the symbol listing kallsyms was handed
+        # (out/kallsyms-input.txt). Its lowest lines say what lies below _text.
         LOG=""
         for f in build.log early.log; do
           if [ -s "$f" ]; then LOG="$f"; break; fi
         done
+        rm -rf failed-objects
+        mkdir -p failed-objects
+        if [ -s out/kallsyms-input.txt ]; then
+          sed -n '1,40p' out/kallsyms-input.txt > failed-objects/kallsyms-input.txt
+        fi
         if [ -n "$LOG" ]; then
-          rm -rf failed-objects
-          mkdir -p failed-objects
           sed -n -E 's/^make(\[[0-9]+\])?: \*\*\* \[[^]]*: ([^] ]+\.o)\] Error [0-9]+$/\2/p' "$LOG" \
             | sort -u > failed-objects/list
           n=0
@@ -1636,7 +1668,7 @@ jobs:
                 i = next((k for k, l in enumerate(lines) if COMMAND.match(l)), None)
                 if i is None:
                     body = "no compiler command line in that log; its end:\n" + \
-                        "\n".join(lines[-15:]).rstrip()
+                            "\n".join(lines[-15:]).rstrip()
                 else:
                     end = next((k for k in range(i + 1, len(lines)) if MAKE_FAIL.match(lines[k])),
                                len(lines))
@@ -1674,6 +1706,11 @@ jobs:
         if again:
             out += ["the failed objects, each compiled again on its own with its command line:",
                     *["[%d] %s" % (n, b) for n, b in enumerate(again, 1)], ""]
+        listing = os.path.join(REBUILDS, "kallsyms-input.txt")
+        if os.path.exists(listing):
+            out += ["what scripts/kallsyms was handed, lowest addresses first; the first line "
+                    "has to be _text, and whatever stands above it is not in the kernel image:",
+                    *rd(listing).rstrip().split("\n"), ""]
         if blocks:
             if again:
                 out += ["the same failures as they appear in the parallel log:"]
