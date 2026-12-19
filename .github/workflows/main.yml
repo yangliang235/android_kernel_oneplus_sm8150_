@@ -15,9 +15,11 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #
 # Everything below is applied at build time; nothing is committed to the kernel tree.
 #
-# If a make step fails, "Report build errors" collects what the compiler and make complained
-# about into the run summary and into annotations, which can be read from outside without
-# signing in (the log itself cannot).
+# If a make step fails, "Report build errors" collects what the compiler, the linker and make
+# complained about into the run summary and into annotations, which can be read from outside
+# without signing in (the log itself cannot); the objects whose compile failed are compiled
+# once more, one at a time and with their command line shown, so their messages are complete
+# and not mixed with each other.
 #
 #  1. zstd dev      upstream zstd dev branch replaces lib/zstd, through zstd's own
 #                   contrib/linux-kernel import. crypto/zstd.c (the algorithm zram
@@ -42,9 +44,12 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   compile) and upstream code with variable-length arrays such as
 #                   fs/ntfs/aops.c, which the author's -Werror=vla rejects. On top of
 #                   that, Ubuntu's GCC 11 turns some warnings into errors that the
-#                   author's GCC 11.1.0 only reports. Everything this workflow adds is
-#                   still compiled first with the tree's strict flags; the full build
-#                   then runs with those rules relaxed to warnings.
+#                   author's GCC 11.1.0 only reports, and the audio techpack builds with
+#                   -Werror of its own and with the "maybe-uninitialized" warning switched
+#                   back on, which five of its stock files do not pass on this compiler.
+#                   Everything this workflow adds is still compiled first with the tree's
+#                   strict flags; the full build then runs with those rules relaxed to
+#                   warnings.
 #
 # NoMount is not integrated.
 # ============================================================================
@@ -331,10 +336,10 @@ jobs:
         #define USHRT_MAX\t((u16)(~0U))
         #endif
         #ifndef SHRT_MAX
-        #define SHRT_MAX\t((s16)(USHRT_MAX>>1))
+        #define SHRT_MAX\t\t((s16)(USHRT_MAX>>1))
         #endif
         #ifndef SHRT_MIN
-        #define SHRT_MIN\t((s16)(-SHRT_MAX - 1))
+        #define SHRT_MIN\t\t((s16)(-SHRT_MAX - 1))
         #endif
         #ifndef INT_MAX
         #define INT_MAX\t\t((int)(~0U>>1))
@@ -1201,11 +1206,21 @@ jobs:
         #  - the author's -Werror=vla rejects upstream code with variable-length arrays that
         #    his own configuration never compiles (fs/ntfs/aops.c, for a start);
         #  - Ubuntu's GCC 11 turns some warnings into errors that the author's GCC 11.1.0 only
-        #    reports (incompatible pointer types and the like).
-        # Which warnings those are is read off the compiler instead of being assumed: -###
-        # shows the options the driver adds by itself. implicit-function-declaration is left
-        # alone, the tree asks for that one itself.
-        # Both rules are demoted to warnings by two lines in the top Makefile, placed right
+        #    reports (incompatible pointer types and the like);
+        #  - the audio techpack (techpack/audio, Qualcomm's code) builds with rules of its
+        #    own: its Kbuild files add -Wall -Werror to the preprocessor flags, which come
+        #    before everything else on the command line, and they switch the
+        #    "maybe-uninitialized" warning back on (EXTRA_CFLAGS, which come after the kernel's
+        #    own flags) after the kernel has switched it off as too noisy. On Ubuntu's GCC
+        #    11.4 five of its stock files fail that way - false "may be used uninitialized"
+        #    reports in the debugfs read/write helpers of the codecs and of the DSP interface,
+        #    where copy_to_user/copy_from_user are inlined. -Wno-error= for that warning counts
+        #    for the whole command line, since the techpack's later -Wmaybe-uninitialized only
+        #    switches the warning on and does not make it an error again.
+        # Which warnings Ubuntu's compiler promotes is read off the compiler instead of being
+        # assumed: -### shows the options the driver adds by itself.
+        # implicit-function-declaration is left alone, the tree asks for that one itself.
+        # All of this is demoted to warnings by two lines in the top Makefile, placed right
         # after the author's own flag. The warnings are still printed; nothing is hidden.
         set -eu
         TMP=$(mktemp -d)
@@ -1218,7 +1233,7 @@ jobs:
         # in case a compiler adds them somewhere -### does not show: -Wno-error= for a warning
         # that is not an error does nothing
         KNOWN="implicit-int int-conversion incompatible-pointer-types discarded-qualifiers"
-        RELAX="-Wno-error=vla"
+        RELAX="-Wno-error=vla -Wno-error=maybe-uninitialized"
         for w in $PROMOTED $KNOWN; do
           case " $RELAX " in
             *" -Wno-error=$w "*) ;;
@@ -1352,18 +1367,46 @@ jobs:
         # linker's and make's complaints are pulled out of it here: they stand at the end of
         # this log and in the run summary, and they are published as annotations - the one
         # part of a run that can be read from outside without signing in.
+        #
+        # That log was written by a parallel make: the messages of the objects that failed
+        # are mixed with each other, and the flags they were compiled with are not in it.
+        # So every object whose compile failed is compiled once more, one at a time, with
+        # the command line shown (make V=1); those logs go into the report as well.
+        LOG=""
+        for f in build.log early.log; do
+          if [ -s "$f" ]; then LOG="$f"; break; fi
+        done
+        if [ -n "$LOG" ]; then
+          rm -rf failed-objects
+          mkdir -p failed-objects
+          sed -n -E 's/^make(\[[0-9]+\])?: \*\*\* \[[^]]*: ([^] ]+\.o)\] Error [0-9]+$/\2/p' "$LOG" \
+            | sort -u > failed-objects/list
+          n=0
+          while read -r obj; do
+            n=$((n + 1))
+            if [ "$n" -gt 12 ]; then break; fi
+            name="$(printf '%02d' "$n")"
+            echo "object: $obj" > "failed-objects/$name.log"
+            make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" V=1 "$obj" \
+              >> "failed-objects/$name.log" 2>&1 < /dev/null && st=0 || st=$?
+            echo "[exit status $st]" >> "failed-objects/$name.log"
+          done < failed-objects/list
+        fi
         python3 - <<'PY'
         #!/usr/bin/env python3
         # After a failed build step: turn its log into one short list of what the compiler, the linker
         # and make complained about. Run from the kernel root, with the logs of the make steps next to
-        # it (early.log, build.log). The list is printed, written to the run summary, and published as
-        # annotations: annotations are the only part of a run that can be read from outside without
-        # signing in, so the errors do not have to be copied out of the log by hand.
+        # it (early.log, build.log) and, when the step has done it, one log per failed object under
+        # failed-objects/, each from compiling that object once more on its own with the command line
+        # shown. The list is printed, written to the run summary, and published as annotations:
+        # annotations are the only part of a run that can be read from outside without signing in, so
+        # the errors do not have to be copied out of the log by hand.
         import os
         import re
         import sys
 
         LOGS = ("build.log", "early.log")
+        REBUILDS = "failed-objects"
         # GitHub keeps, per step, at most 10 error and 10 warning annotations, and a message is at
         # most 4096 characters long. Notices have no documented limit; they take what is left.
         MAX_CHUNK = 3600
@@ -1371,20 +1414,46 @@ jobs:
         WARN_NOTES = 10
         NOTICE_NOTES = 20
         MAX_SUMMARY = 200000
-        CONTEXT_AFTER = 8
+        CONTEXT_AFTER = 12      # lines kept below an error found in the parallel log
+        LOOKAHEAD = 40          # how far below the error those lines may be
         MAX_TARGETS = 200
+        MAX_BLOCKS = 60
+        CMD_MAX = 1500
 
         DIAG = re.compile(
             r"(?:^|\s)(?:fatal )?error: "      # gcc, the linker, python, ...
             r"|undefined reference to"         # the linker
             r"|cannot find -l"                 # the linker
+            r"|undefined!"                     # modpost
+            r"|^\s*ERROR: "                    # modpost, dtc, ...
             r"|No rule to make target"         # make
+            r"|command not found"              # a tool that is not installed
+            r"|\S+: not found\b"               # the same, as /bin/sh puts it (sparse, bc, ...)
+            r"|^\s*make(?:\[\d+\])?: \*\*\* \[.*\] (?:Terminated|Killed|Interrupt|Segmentation fault|Bus error)"
+                                                # a process the kernel or make itself did away with
+            r"|internal compiler error"        # gcc
+            r"|Traceback \(most recent call last\)"    # python
             r"|^Cannot use CONFIG_")           # the kernel's own configure checks
         MAKE_FAIL = re.compile(r"^\s*make(?:\[\d+\])?: \*\*\* \[.*\] Error \d+\s*$")
         # gcc names the function in the line before the error: "file.c: In function 'name':"
         HEAD = re.compile(r"^(?:\S+: )?In function |^(?:\S+: )?In file included from ")
+        # the include chain gcc prints when a diagnostic moves to another file: either "In file
+        # included from ..." (a HEAD line) or the bare location "file.h:14:0,", then indented
+        # "from ..." lines
+        CHAIN = re.compile(r"^\S+:\d+:\d+,|^\s+from ")
+        # kbuild's line for the object being compiled: "  CC [M] dir/file.o"
+        COMPILE = re.compile(r"^\s*CC(?: \[M\])?\s+(\S+)")
+        # the source file gcc names in "dir/file.c: In function ...", and the object made from it
+        STEM_H = re.compile(r"^(?:\S*/)?(\S+)\.[chS]: ")
+        STEM_O = re.compile(r"^(?:\S*/)?(\S+)\.o$")
+        # a top-level diagnostic: starts a new block below an error
+        NEXT = re.compile(r"^(?:\S+: )?\S+:\d+:\d+: (?:fatal )?(?:warning|error): ")
         # a line kbuild prints before it runs a tool; the block of one error ends there
         KBUILD = re.compile(r"^\s*[A-Z]{2,10}\s{2,}\S")
+        # a line of source quoted below a diagnostic, with its line number
+        QUOTED = re.compile(r"^\s*\d+\s*\|")
+        # what make V=1 echoes before it runs the compiler
+        COMMAND = re.compile(r"^\s*(?:\S*/)?(?:ccache\s+)?\S*gcc\S*\s+.*\s-c\s+-o\s\S+")
 
 
         def rd(p):
@@ -1403,44 +1472,121 @@ jobs:
             return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
-        def note(level, title, msg):
+        def note_raw(level, title, msg):
+            """msg is already escaped, as it goes out"""
             title = esc(title).replace(":", "%3A").replace(",", "%2C")
-            emit("::%s title=%s::%s\n" % (level, title[:255], esc(msg)))
+            emit("::%s title=%s::%s\n" % (level, title[:255], msg))
+
+
+        def note(level, title, msg):
+            note_raw(level, title, esc(msg))
+
+
+        def scan(lines):
+            """the diagnostics of a log: for every error line, the lines around it"""
+            blocks, seen = [], set()
+            for i, line in enumerate(lines):
+                if QUOTED.match(line) or MAKE_FAIL.match(line) or not DIAG.search(line):
+                    continue
+                start = i
+                if i > 0 and HEAD.match(lines[i - 1]):
+                    start = i - 1
+                    # the "CC dir/file.o" line above it belongs to it only if it is made from the
+                    # same file: in a parallel log another object's lines come to stand in between
+                    h, o = STEM_H.match(lines[start]), COMPILE.match(lines[start - 1]) if start > 0 else None
+                    if h and o and STEM_O.match(o.group(1)) and STEM_O.match(o.group(1)).group(1) == h.group(1):
+                        start -= 1
+                block = lines[start:i + 1]
+                kept = 0
+                for l in lines[i + 1:i + 1 + LOOKAHEAD]:
+                    if not l.strip() or DIAG.search(l) or MAKE_FAIL.match(l) or NEXT.match(l):
+                        break
+                    if KBUILD.match(l) or CHAIN.match(l) or HEAD.match(l):
+                        continue            # what another compile or the include chain put in between
+                    block.append(l)
+                    kept += 1
+                    if kept >= CONTEXT_AFTER:
+                        break
+                text = "\n".join(block).rstrip()
+                if text not in seen:
+                    seen.add(text)
+                    blocks.append(text)
+            return blocks
+
+
+        def command(line):
+            """the compiler command line without the options that are the same for every file"""
+            keep, skip = [], False
+            for x in line.split():
+                if skip:
+                    skip = False
+                elif x in ("-include", "-isystem", "-iwithprefix", "-iwithprefixbefore", "-imultilib"):
+                    skip = True
+                elif not x.startswith(("-I", "-Wp,", "-D\"KBUILD_", "-DKBUILD_")):
+                    keep.append(x)
+            s = " ".join(keep)
+            return s if len(s) <= CMD_MAX else s[:CMD_MAX] + " ..."
+
+
+        def rebuilds():
+            """what the objects compiled again on their own printed: one block per object"""
+            out = []
+            if not os.path.isdir(REBUILDS):
+                return out
+            for name in sorted(os.listdir(REBUILDS)):
+                if not name.endswith(".log"):
+                    continue
+                lines = rd(os.path.join(REBUILDS, name)).split("\n")
+                obj = lines[0][8:] if lines[0].startswith("object: ") else name
+                status = next((l for l in reversed(lines) if l.startswith("[exit status ")),
+                              "[exit status unknown]")
+                i = next((k for k, l in enumerate(lines) if COMMAND.match(l)), None)
+                if i is None:
+                    body = "no compiler command line in that log; its end:\n" + \
+                        "\n".join(lines[-15:]).rstrip()
+                else:
+                    end = next((k for k in range(i + 1, len(lines)) if MAKE_FAIL.match(lines[k])),
+                               len(lines))
+                    said = [l for l in lines[i + 1:end]
+                            if l.strip() and not l.startswith("[exit status")
+                            and not CHAIN.match(l) and "In file included from " not in l]
+                    body = "compiled with: " + command(lines[i])
+                    body += "\n" + ("\n".join(said) if said else
+                                    "(nothing else: the object compiles when it is compiled on its "
+                                    "own - the build ran out of memory or a compiler was killed)")
+                out.append("%s - %s\n%s" % (obj, status, body))
+            return out
 
 
         log = next((p for p in LOGS if os.path.exists(p) and os.path.getsize(p) > 0), None)
         if log is None:
-            print("[build-errors] none of %s exists: no make step has run in this job" % ", ".join(LOGS))
+            print("[build-errors] none of %s exists: no make step has run in this job"
+                  % ", ".join(LOGS))
             sys.exit(0)
 
         lines = rd(log).split("\n")
-        blocks, seen, targets = [], set(), []
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            if MAKE_FAIL.match(line):
-                if line not in targets:
-                    targets.append(line)
-            elif DIAG.search(line):
-                start = i - 1 if i > 0 and HEAD.match(lines[i - 1]) else i
-                block = lines[start:i + 1]
-                for l in lines[i + 1:i + 1 + CONTEXT_AFTER]:
-                    # the "In function" line below belongs to the next error, not to this one
-                    if KBUILD.match(l) or HEAD.match(l) or DIAG.search(l) or MAKE_FAIL.match(l):
-                        break
-                    block.append(l)
-                key = (lines[start], line)
-                if key not in seen:
-                    seen.add(key)
-                    blocks.append("\n".join(block).rstrip())
-            i += 1
+        blocks = scan(lines)[:MAX_BLOCKS]
+        targets = []
+        for line in lines:
+            if MAKE_FAIL.match(line) and line not in targets:
+                targets.append(line)
+        again = rebuilds()
+        listed = os.path.join(REBUILDS, "list")
+        failed = len(rd(listed).split()) if os.path.exists(listed) else 0
 
-        out = ["build errors, from %s: %d diagnostic(s), %d failed make target(s)"
-               % (log, len(blocks), len(targets)), ""]
+        out = ["build errors, from %s: %d diagnostic(s), %d failed make target(s)%s"
+               % (log, len(blocks), len(targets),
+                  ", %d of %d failed object(s) compiled again on their own" % (len(again), failed)
+                  if failed else ""), ""]
+        if again:
+            out += ["the failed objects, each compiled again on its own with its command line:",
+                    *["[%d] %s" % (n, b) for n, b in enumerate(again, 1)], ""]
         if blocks:
+            if again:
+                out += ["the same failures as they appear in the parallel log:"]
             for n, b in enumerate(blocks, 1):
                 out += ["[%d]" % n, b, ""]
-        else:
+        elif not again:
             out += ["nothing in the log matches a compiler or make error; the end of the log:",
                     *lines[-60:], ""]
         if targets:
@@ -1456,29 +1602,32 @@ jobs:
                 f.write("```\n" + text[:MAX_SUMMARY] + "```\n")
         emit(text)
 
+        # the limit counts for the message as it goes out, escapes included
+        EOL = esc("\n")
         pieces = []
         for l in text.split("\n"):
-            while len(l) > MAX_CHUNK:
-                pieces.append(l[:MAX_CHUNK])
-                l = l[MAX_CHUNK:]
-            pieces.append(l)
+            e = esc(l)
+            while len(e) > MAX_CHUNK:
+                pieces.append(e[:MAX_CHUNK])
+                e = e[MAX_CHUNK:]
+            pieces.append(e)
         chunks, cur = [], ""
-        for l in pieces:
-            if cur and len(cur) + 1 + len(l) > MAX_CHUNK:
+        for e in pieces:
+            if cur and len(cur) + len(EOL) + len(e) > MAX_CHUNK:
                 chunks.append(cur)
-                cur = l
+                cur = e
             else:
-                cur = l if not cur else cur + "\n" + l
+                cur = e if not cur else cur + EOL + e
         if cur:
             chunks.append(cur)
         for i, c in enumerate(chunks):
             title = "build errors %d/%d (%s)" % (i + 1, len(chunks), log)
             if i < ERROR_NOTES:
-                note("error", title, c)
+                note_raw("error", title, c)
             elif i < ERROR_NOTES + WARN_NOTES:
-                note("warning", title, c)
+                note_raw("warning", title, c)
             elif i < ERROR_NOTES + WARN_NOTES + NOTICE_NOTES:
-                note("notice", title, c)
+                note_raw("notice", title, c)
             else:
                 note("notice", "build errors: only the first part is published as annotations",
                      "%d more part(s) are in the run summary and in the log of the step "
