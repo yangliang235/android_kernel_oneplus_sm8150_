@@ -65,7 +65,11 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   already converts fs/f2fs/compress.c to the kernel zstd API; the
 #                   changes below turn the compression path on (LZO / LZ4 / ZSTD), verify
 #                   it, and compile fs/f2fs/ in the early step under the tree's strict
-#                   flags. The flashable zip is laid out like a standard AnyKernel3
+#                   flags. data.c calls two helpers (f2fs_readpage_limit,
+#                   f2fs_verity_in_progress) that this tree's f2fs.h never got with
+#                   the backport; a step adds them back with the verity-off behaviour
+#                   (no fsverity in this 4.14 tree). The flashable zip is laid out like
+#                   a standard AnyKernel3
 #                   kernel package: Image.gz + a QCDT-format dtb + a generated props
 #                   file, alongside tools/, META-INF/, LICENSE and anykernel.sh.
 #
@@ -1018,6 +1022,74 @@ jobs:
         if "irq guard" not in guard or "socket guard" not in guard:
             die("rekernel.c: guards are incomplete")
         print("[rekernel-fix] OK: Re-Kernel is ready to build on 4.14")
+        PY
+    # ===== f2fs helpers this tree lost =====
+    - name: Provide the f2fs helpers this 4.14 tree is missing
+      run: |
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # fs/f2fs/data.c in this tree comes from a newer f2fs (it has the compression
+        # read/write paths) but its 4.14 f2fs.h never received two helpers that code calls:
+        #   f2fs_readpage_limit()    - f2fs_read_multi_pages(), to find the last block of a
+        #                              compressed file (above EOF pages are zeroed)
+        #   f2fs_verity_in_progress()- f2fs_write_end(), in the compressed-write path
+        # Both live inside CONFIG_F2FS_FS_COMPRESSION, which is why the tree built fine
+        # until compression was switched on. Upstream defines them in f2fs.h. This tree
+        # has no fsverity at all (no CONFIG_FS_VERITY, no IS_VERITY, no <linux/fsverity.h>),
+        # so the verity branches of the upstream definitions reduce to their else cases:
+        #   f2fs_readpage_limit()      -> i_size_read(inode)
+        #   f2fs_verity_in_progress()  -> false
+        # Add them to f2fs.h, just before its closing header-guard #endif, so every f2fs
+        # translation unit sees them.
+        import re
+        import sys
+        def die(msg):
+            sys.exit("[f2fs-helpers] FAIL: " + msg)
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+        p = "fs/f2fs/f2fs.h"
+        d = rd("fs/f2fs/data.c")
+        s = rd(p)
+        # the callers must really be there: if the tree changes, say so instead of
+        # quietly adding an unused helper
+        for fn in ("f2fs_readpage_limit", "f2fs_verity_in_progress"):
+            if not re.search(r"\b" + fn + r"\s*\(", d):
+                die("data.c: expected a call to " + fn + " - did the backport change?")
+        HELPERS = (
+            ("f2fs_readpage_limit", "loff_t", "\treturn i_size_read(inode);",
+             "the read limit is the file size; this tree has no fsverity"),
+            ("f2fs_verity_in_progress", "bool", "\treturn false;",
+             "no fsverity in this tree, so verity is never in progress"),
+        )
+        for fn, ret, body, why in HELPERS:
+            if re.search(r"static\s+inline\s+" + ret + r"\s+" + fn + r"\s*\(", s):
+                print("[f2fs-helpers] f2fs.h: " + fn + " already defined")
+                continue
+            block = ("\n/* [f2fs-compat] " + why + ". This 4.14 tree lost the helper\n"
+                     " * when the f2fs compression path was backported; data.c calls it. */\n"
+                     "static inline " + ret + " " + fn + "(struct inode *inode)\n"
+                     "{\n" + body + "\n}\n")
+            # the header guard ends the file; insert immediately before it
+            m = re.search(r"^[ \t]*#endif[ \t]*/\*[ \t]*_LINUX_F2FS_H[ \t]*\*/[ \t]*$",
+                          s, re.M)
+            if not m:
+                ends = list(re.finditer(r"^[ \t]*#endif\b", s, re.M))
+                if not ends:
+                    die("f2fs.h: cannot find the closing #endif of the header guard")
+                m = ends[-1]
+            s = s[:m.start()] + block + "\n" + s[m.start():]
+            wr(p, s)
+            print("[f2fs-helpers] f2fs.h: added " + fn + "()")
+        s = rd(p)
+        for fn, ret, _, _ in HELPERS:
+            if not re.search(r"static\s+inline\s+" + ret + r"\s+" + fn +
+                             r"\s*\(\s*struct\s+inode\s*\*inode\s*\)", s):
+                die("f2fs.h: " + fn + " definition is missing after the edit")
+        print("[f2fs-helpers] OK: compression helpers are defined (verity off)")
         PY
     # ===== configure =====
     - name: Keep kallsyms to the symbols that are defined somewhere
