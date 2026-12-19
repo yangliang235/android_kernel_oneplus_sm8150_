@@ -81,7 +81,7 @@ jobs:
       CCACHE_NOHASHDIR: "true"
       CCACHE_MAXSIZE: "2G"
       CCACHE_HARDLINK: "true"
-      KERNEL_DEFCONFIG: "blu_spark_defconfig"
+      KERNEL_DEFCONFIG: "sm8150-perf_defconfig"
       # Kbuild picks gcc, ld, ar, ... of CROSS_COMPILE by itself; only the C compiler is
       # named on each make command line, to put ccache in front of it
       # (CC="ccache aarch64-linux-gnu-gcc"). CROSS_COMPILE_ARM32 is for the 32-bit vDSO.
