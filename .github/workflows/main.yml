@@ -48,8 +48,14 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   init_net-only netfilter hooks, late_initcall, softirq guards).
 #                   Toggle: REKERNEL, default 0 = not integrated at all (clean A/B
 #                   package for boot hangs); 1 = integrate as described above.
-#  5. conservative  already CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y in blu_spark_defconfig;
-#                   it is verified after configuration.
+#  5. governor      blu_spark_defconfig defaults to CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y,
+#                   which pins every CPU policy (incl. the prime core) at max frequency - the
+#                   "big core locked at 100%" symptom. DEFAULT_GOVERNOR (default conservative)
+#                   switches the compile-time default to conservative, which blu_spark_defconfig
+#                   builds in (CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y; arter97's stock kernel has no
+#                   such governor) and ramps frequency with load. schedutil is already the ROM's
+#                   runtime on-boot governor, so it is not used as the compile-time default here.
+#                   Set DEFAULT_GOVERNOR=performance to keep the stock locked default.
 #  6. stock tree    blu_spark_defconfig enables two things that cannot be built in this
 #                   tree as it is: SMACK (switched off here - the tree's socket security
 #                   field is SELinux's own structure, so SMACK's socket hooks do not
@@ -125,6 +131,16 @@ jobs:
       ZSTD_DEV: "1"
       # Compile-time default of vm.swappiness, 0..200.
       SWAPPINESS_DEFAULT: "200"
+      # blu_spark_defconfig ships CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y, which pins
+      # every CPU policy (incl. the prime cluster) at its max frequency - the "big core
+      # stuck at 100%" symptom. arter97's own kernel switches away from it via a script in
+      # his ramdisk, which a plain AK3 build (ROM ramdisk kept) does not have. So we switch
+      # the compile-time default here. "conservative" (default) is built into this tree via
+      # blu_spark_defconfig (CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y; arter97's stock kernel does
+      # not ship it) and ramps frequency with load. schedutil is already the ROM's runtime
+      # on-boot governor, so setting it as the compile-time default changes nothing;
+      # "performance" keeps the stock locked-at-max default.
+      DEFAULT_GOVERNOR: "conservative"
       # "0" (default): do NOT replace the boot dt segment. AnyKernel3's flash_boot
       #   repacks the ROM's existing dt, so the kernel is tested against the exact
       #   dt/overlay set the ROM ships. Use this for an A/B against a dt problem.
@@ -835,6 +851,72 @@ jobs:
             die("writeback_limit_store() is missing")
         print("[zram-wblimit] OK: /sys/block/zramX/writeback_limit is a RW node under CONFIG_ZRAM_WRITEBACK")
         PY
+    - name: Add zram writeback_limit_enable sysfs attribute
+      run: |
+        python3 - <<'PY'
+        # Companion on/off node of writeback_limit. Standard zram exposes these
+        # two together: writeback_limit holds the daily cap, writeback_limit_enable
+        # is the 0/1 switch. Like writeback_limit it only stores a value for the
+        # user's own module - the kernel makes no decision from it, so this cannot
+        # change writeback behaviour or boot. Mirrors backing_dev / bd_stat layout.
+        import sys
+        def die(msg):
+            sys.exit("[zram-wblimit-en] FAIL: " + msg)
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+        p = "drivers/block/zram/zram_drv.c"
+        s = rd(p)
+        if "dev_attr_writeback_limit_enable" in s or "writeback_limit_enable_show" in s:
+            print("[zram-wblimit-en] writeback_limit_enable attribute already present")
+        else:
+            ANCHOR = "static DEVICE_ATTR_RW(writeback_limit);"
+            n = s.count(ANCHOR)
+            if n != 1:
+                die("expected exactly one writeback_limit DEVICE_ATTR, found %d" % n)
+            NEW = (
+                "static DEVICE_ATTR_RW(writeback_limit);\n"
+                "static unsigned long writeback_limit_enable;\n"
+                "static ssize_t writeback_limit_enable_show(struct device *dev,\n"
+                "\t\tstruct device_attribute *attr, char *buf)\n"
+                "{\n"
+                "\treturn scnprintf(buf, PAGE_SIZE, \"%lu\\n\", writeback_limit_enable);\n"
+                "}\n"
+                "static ssize_t writeback_limit_enable_store(struct device *dev,\n"
+                "\t\tstruct device_attribute *attr, const char *buf, size_t len)\n"
+                "{\n"
+                "\tint err;\n"
+                "\tunsigned long val;\n"
+                "\n"
+                "\terr = kstrtoul(buf, 10, &val);\n"
+                "\tif (err)\n"
+                "\t\treturn err;\n"
+                "\twriteback_limit_enable = val;\n"
+                "\treturn len;\n"
+                "}\n"
+                "static DEVICE_ATTR_RW(writeback_limit_enable);"
+            )
+            s = s.replace(ANCHOR, NEW, 1)
+            ARR = "\t&dev_attr_writeback_limit.attr,\n"
+            n2 = s.count(ARR)
+            if n2 != 1:
+                die("expected exactly one writeback_limit attr in zram_disk_attrs, found %d" % n2)
+            s = s.replace(ARR, ARR + "\t&dev_attr_writeback_limit_enable.attr,\n", 1)
+            wr(p, s)
+            print("[zram-wblimit-en] added /sys/block/zramX/writeback_limit_enable (RW integer)")
+        s2 = rd(p)
+        if s2.count("&dev_attr_writeback_limit_enable.attr,") != 1:
+            die("writeback_limit_enable attr appears in zram_disk_attrs %d times, expected 1"
+                % s2.count("&dev_attr_writeback_limit_enable.attr,"))
+        if "static DEVICE_ATTR_RW(writeback_limit_enable);" not in s2:
+            die("writeback_limit_enable DEVICE_ATTR is missing")
+        if "static ssize_t writeback_limit_enable_store(" not in s2:
+            die("writeback_limit_enable_store() is missing")
+        print("[zram-wblimit-en] OK: /sys/block/zramX/writeback_limit_enable is a RW node")
+        PY
     # ===== 3. swappiness =====
     - name: Allow vm.swappiness up to 200
       run: |
@@ -1438,6 +1520,47 @@ jobs:
         # "assignment to expression with array type"). OxygenOS uses SELinux, which stays
         # on; SMACK is switched off.
         printf '%s\n' "# CONFIG_SECURITY_SMACK is not set" >> out/.config
+        # Switch the compile-time default CPU governor. The Kconfig choice is mutually
+        # exclusive, so clear every DEFAULT_GOV_*=y and set exactly the one requested.
+        python3 - "$DEFAULT_GOVERNOR" <<'PY'
+        import sys
+        def die(msg):
+            sys.exit("[gov] FAIL: " + msg)
+        want = sys.argv[1].strip().lower()
+        if not want:
+            print("[gov] empty DEFAULT_GOVERNOR - leaving defconfig default untouched")
+            sys.exit(0)
+        p = "out/.config"
+        with open(p, "r", newline="") as f:
+            s = f.read()
+        lines = s.splitlines()
+        sym = "CONFIG_CPU_FREQ_DEFAULT_GOV_" + want.upper()
+        # The chosen governor must actually be compiled into the tree. performance,
+        # schedutil, conservative, ondemand, powersave are all built by this defconfig.
+        if not any(l == "CONFIG_CPU_FREQ_GOV_" + want.upper() + "=y" for l in lines):
+            die("governor '%s' is not compiled in (no CONFIG_CPU_FREQ_GOV_%s=y)" %
+                (want, want.upper()))
+        # Clear the whole default-governor choice group.
+        cleared = []
+        for l in lines:
+            if l.startswith("CONFIG_CPU_FREQ_DEFAULT_GOV_") and l.endswith("=y"):
+                name = l[:-len("=y")]                      # CONFIG_CPU_FREQ_DEFAULT_GOV_XXX
+                cleared.append("# " + name + " is not set")
+            else:
+                cleared.append(l)
+        # Turn the requested one back on (replace its canonical "is not set", else append).
+        marker = "# " + sym + " is not set"
+        if marker in cleared:
+            cleared = [sym + "=y" if l == marker else l for l in cleared]
+        elif sym + "=y" not in cleared:
+            cleared.append(sym + "=y")
+        with open(p, "w", newline="") as f:
+            f.write("\n".join(cleared) + "\n")
+        n = sum(1 for l in cleared if l.startswith("CONFIG_CPU_FREQ_DEFAULT_GOV_") and l.endswith("=y"))
+        if n != 1 or sym + "=y" not in cleared:
+            die("expected exactly one default governor (%s), got %d" % (sym, n))
+        print("[gov] default governor -> %s" % sym)
+        PY
         make $KERNEL_CMDLINE olddefconfig CC="ccache aarch64-linux-gnu-gcc"
         REQ="
         CONFIG_ZRAM CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
@@ -1469,6 +1592,15 @@ jobs:
         if ! grep -q '^# CONFIG_SECURITY_SMACK is not set$' out/.config; then
           echo "CONFIG_SECURITY_SMACK is still enabled after olddefconfig - something selects it?"
           exit 1
+        fi
+        if [ -n "$DEFAULT_GOVERNOR" ]; then
+          GOV_SYM="CONFIG_CPU_FREQ_DEFAULT_GOV_$(echo "$DEFAULT_GOVERNOR" | tr '[:lower:]' '[:upper:]')"
+          if ! grep -q "^$GOV_SYM=y$" out/.config; then
+            echo "Default governor did not survive olddefconfig - expected $GOV_SYM=y"
+            grep -E "^CONFIG_CPU_FREQ_DEFAULT_GOV_[A-Z]+=" out/.config || true
+            exit 1
+          fi
+          echo "default governor: $GOV_SYM"
         fi
         echo ""
         echo "== effective configuration"
@@ -1674,7 +1806,8 @@ jobs:
           printf 'kernel.arch=arm64\n'
           printf 'build.date=%s\n' "$(date -u +%Y-%m-%d)"
           if [ "$F2FS_LIVE_PATCH" = "1" ]; then FF_FEATURE="F2FS-LIVE,"; else FF_FEATURE=""; fi
-          printf 'features=%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE"
+          GOV_FEATURE="GOV-$(echo "$DEFAULT_GOVERNOR" | tr '[:lower:]' '[:upper:]'),"
+          printf 'features=%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE" "$GOV_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
         } > AnyKernel3/props
