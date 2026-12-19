@@ -49,13 +49,14 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   every page, "huge" writes incompressible pages (obj_size==PAGE_SIZE,
 #                   this tree has no ZRAM_HUGE flag). Set MANUAL_WRITEBACK=0 to keep the
 #                   stock arter97 auto writer and the no-op limit nodes.
-#  2c. WiFi ko      Toggle: FIX_WIFI_MODVERSIONS, default 1 = CONFIG_MODVERSIONS=y so this
-#                   kernel's vermagic carries the "modversions" flag that
-#                   /vendor/lib/modules/qca_cld3_wlan.ko was built with. same_magic() skips
-#                   the version number (4.14.117 vs 4.14.233) but compares the flags, so
-#                   without it the vendor wlan.ko is rejected (-ENOEXEC) and WiFi rolls
-#                   back. WARNING: this also enables symbol CRC checking; if a module then
-#                   says "disagrees about version of symbol", set this toggle back to 0.
+#  2c. WiFi ko      Toggle: FIX_WIFI_MODVERSIONS, default 1 = stamp "modversions" into the
+#                   kernel's VERMAGIC_STRING (patch include/linux/vermagic.h) so it matches
+#                   /vendor/lib/modules/qca_cld3_wlan.ko. same_magic() skips the version
+#                   number (4.14.117 vs 4.14.233) but compares the flags. CONFIG_MODVERSIONS
+#                   itself stays OFF: enabling it on 4.14 + GCC 11 generates __crc_* absolute
+#                   relocations and the vmlinux link fails (R_AARCH64_ABS32). With it off
+#                   there is no __kcrctab, so check_version() gets crc=NULL and accepts the
+#                   module with NO CRC comparison. Set 0 to revert to stock vermagic.
 #  3. swappiness    the tree already has CONFIG_INCREASE_MAXIMUM_SWAPPINESS (max 200);
 #                   it is switched on, the default becomes 200, and arter97's
 #                   "rswappiness" sysctl is renamed to the standard "swappiness"
@@ -203,14 +204,13 @@ jobs:
       # "1" (default): port manual writeback, disable auto writeback.
       # "0": keep the stock arter97 auto-writeback behaviour (nodes stay no-ops).
       MANUAL_WRITEBACK: "1"
-      # WiFi: force CONFIG_MODVERSIONS=y so the kernel vermagic includes the "modversions"
-      # flag that /vendor/lib/modules/qca_cld3_wlan.ko was built with. same_magic() skips
-      # the version number but compares flags; without it the ko is rejected and WiFi
-      # auto-rolls-back on every enable. WARNING: this also enables symbol CRC checks;
-      # old vendor ko's built for 4.14.117 may then fail with "disagrees about version of
-      # symbol" - set to "0" to revert to the stock no-MODVERSIONS build.
-      # "1" (default): force MODVERSIONS on (verify WiFi after boot).
-      # "0": keep the defconfig default.
+      # WiFi: stamp the "modversions" flag into the kernel's vermagic string so it matches
+      # the vendor wlan.ko (same_magic skips the version number, compares the flags). Done by
+      # patching include/linux/vermagic.h, NOT by enabling CONFIG_MODVERSIONS: on this 4.14
+      # tree with GCC 11 that config generates __crc_* absolute relocations and the vmlinux
+      # link fails (R_AARCH64_ABS32). With MODVERSIONS off there is no __kcrctab, so
+      # check_version() gets crc=NULL and accepts the ko without CRC comparison.
+      # "1" (default): patch vermagic (verify WiFi after boot). "0": stock vermagic.
       FIX_WIFI_MODVERSIONS: "1"
       # On-boot fstab patch for f2fs /data, reproduced from arter97's R71 kernel. The
       # ROM's /vendor/etc/fstab.qcom says "ext4"; a live-formatted f2fs /data needs it to
@@ -1815,12 +1815,12 @@ jobs:
           OPTS="$OPTS CONFIG_F2FS_FS_COMPRESSION=y CONFIG_F2FS_FS_ZSTD=y CONFIG_F2FS_FS_LZ4=y CONFIG_F2FS_FS_LZO=y"
         fi
         # WiFi: the vendor wlan.ko carries "modversions" in its vermagic. same_magic()
-        # skips the version number but compares the flags, so without this the ko is
-        # rejected (-ENOEXEC) and WiFi rolls back. Force MODVERSIONS (and its MODULES
-        # dependency) on so the kernel stamps the same flag.
-        if [ "$FIX_WIFI_MODVERSIONS" = "1" ]; then
-          OPTS="$OPTS CONFIG_MODULES=y CONFIG_MODVERSIONS=y"
-        fi
+        # skips the version number but compares the flags, so without it the ko is
+        # rejected (-ENOEXEC) and WiFi rolls back. We do NOT enable CONFIG_MODVERSIONS:
+        # on 4.14 + GCC 11 it emits __crc_* absolute relocations in ___ksymtab and the
+        # vmlinux link fails (R_AARCH64_ABS32). Instead include/linux/vermagic.h is
+        # patched below so the string carries the flag while the CRC machinery stays
+        # off; check_version() then sees crc=NULL and accepts the ko with no CRC check.
         # unquoted on purpose: word splitting turns $OPTS into one argument per line
         printf '%s\n' $OPTS >> out/.config
         # blu_spark_defconfig enables SMACK besides SELinux. In this tree sk_security is
@@ -1830,6 +1830,42 @@ jobs:
         # "assignment to expression with array type"). OxygenOS uses SELinux, which stays
         # on; SMACK is switched off.
         printf '%s\n' "# CONFIG_SECURITY_SMACK is not set" >> out/.config
+        # WiFi vermagic: stamp "modversions" into VERMAGIC_STRING without CONFIG_MODVERSIONS.
+        # Idempotent, and reverts cleanly when the toggle is 0.
+        python3 - "$FIX_WIFI_MODVERSIONS" <<'PY'
+        import sys
+        enabled = sys.argv[1].strip() == "1"
+        p = "include/linux/vermagic.h"
+        s = open(p).read()
+        OLD = "#else\n#define MODULE_VERMAGIC_MODVERSIONS \"\"\n#endif"
+        NEW = "#else\n#define MODULE_VERMAGIC_MODVERSIONS \"modversions \"\n#endif"
+        FLAG = '#define MODULE_VERMAGIC_MODVERSIONS "modversions "'
+        if enabled:
+            if NEW in s:
+                print("[wifi-vermagic] already patched")
+            else:
+                if s.count(OLD) != 1:
+                    sys.exit("[wifi-vermagic] FAIL: expected 1 empty else-branch, got %d" % s.count(OLD))
+                s = s.replace(OLD, NEW, 1)
+                open(p, "w").write(s)
+                print("[wifi-vermagic] stamped modversions into vermagic.h")
+        else:
+            if OLD in s:
+                print("[wifi-vermagic] disabled, stock vermagic already in place")
+            elif NEW in s:
+                s = s.replace(NEW, OLD, 1)
+                open(p, "w").write(s)
+                print("[wifi-vermagic] reverted to stock vermagic")
+            else:
+                sys.exit("[wifi-vermagic] FAIL: unexpected vermagic.h state")
+        s = open(p).read()
+        stamped = NEW in s   # the #else branch actually carries the flag (the active one)
+        if enabled and not stamped:
+            sys.exit("[wifi-vermagic] FAIL: flag missing after patch")
+        if (not enabled) and stamped:
+            sys.exit("[wifi-vermagic] FAIL: flag still stamped while disabled")
+        print("[wifi-vermagic] OK: active vermagic carries modversions =", stamped)
+        PY
         # Switch the compile-time default CPU governor. The Kconfig choice is mutually
         # exclusive, so clear every DEFAULT_GOV_*=y and set exactly the one requested.
         python3 - "$DEFAULT_GOVERNOR" <<'PY'
@@ -1894,9 +1930,6 @@ jobs:
         if [ "$ZRAM_DEDUP" = "1" ]; then
           REQ="$REQ CONFIG_ZRAM_DEDUP"
         fi
-        if [ "$FIX_WIFI_MODVERSIONS" = "1" ]; then
-          REQ="$REQ CONFIG_MODULES CONFIG_MODVERSIONS"
-        fi
         MISSING=
         for sym in $REQ; do
           grep -q "^$sym=y$" out/.config || MISSING="$MISSING $sym"
@@ -1911,9 +1944,10 @@ jobs:
           echo "execprog: f2fs post_boot injector enabled (arter97 mechanism)"
         fi
         if [ "$FIX_WIFI_MODVERSIONS" = "1" ]; then
-          grep -q '^CONFIG_MODVERSIONS=y$' out/.config || { echo "CONFIG_MODVERSIONS missing after olddefconfig - vendor wlan.ko will not load"; exit 1; }
+          grep -q '^# CONFIG_MODVERSIONS is not set$' out/.config || { echo "CONFIG_MODVERSIONS must stay OFF (else __crc_* link fails)"; exit 1; }
           grep -q '^CONFIG_MODULES=y$' out/.config || { echo "CONFIG_MODULES missing after olddefconfig"; exit 1; }
-          echo "wifi: CONFIG_MODVERSIONS=y (vermagics will carry 'modversions' to match vendor ko)"
+          grep -q '#define MODULE_VERMAGIC_MODVERSIONS "modversions "' include/linux/vermagic.h || { echo "vermagic modversions flag missing"; exit 1; }
+          echo "wifi: vermagic carries 'modversions'; CONFIG_MODVERSIONS OFF (no CRC relocations)"
         fi
         if ! grep -q '^# CONFIG_SECURITY_SMACK is not set$' out/.config; then
           echo "CONFIG_SECURITY_SMACK is still enabled after olddefconfig - something selects it?"
@@ -1930,7 +1964,7 @@ jobs:
         fi
         echo ""
         echo "== effective configuration"
-        grep -E "^CONFIG_(ZRAM|ZRAM_DEDUP|ZRAM_WRITEBACK|ZRAM_TRACK_ENTRY_ACTIME|ZRAM_MEMORY_TRACKING|CRYPTO_CRC32C|LIBCRC32C|REKERNEL|REKERNEL_NETWORK|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|ZSTD_COMMON|F2FS_FS|F2FS_FS_COMPRESSION|F2FS_FS_ZSTD|F2FS_FS_LZ4|F2FS_FS_LZO|F2FS_FS_SECURITY|INCREASE_MAXIMUM_SWAPPINESS|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_DEFAULT_GOV_[A-Z]+|USER_NS|KALLSYMS_ALL|SECURITY_SELINUX|DEFAULT_SECURITY|LOCALVERSION|MODULES|MODVERSIONS)=" out/.config || true
+        grep -E "^CONFIG_(ZRAM|ZRAM_DEDUP|ZRAM_WRITEBACK|ZRAM_TRACK_ENTRY_ACTIME|ZRAM_MEMORY_TRACKING|CRYPTO_CRC32C|LIBCRC32C|REKERNEL|REKERNEL_NETWORK|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|ZSTD_COMMON|F2FS_FS|F2FS_FS_COMPRESSION|F2FS_FS_ZSTD|F2FS_FS_LZ4|F2FS_FS_LZO|F2FS_FS_SECURITY|INCREASE_MAXIMUM_SWAPPINESS|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_DEFAULT_GOV_[A-Z]+|USER_NS|KALLSYMS_ALL|SECURITY_SELINUX|DEFAULT_SECURITY|LOCALVERSION|MODULES)=" out/.config || true
         if [ "$ZSTD_DEV" = "1" ]; then
           echo "zstd: $(grep -E 'define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) ' include/linux/zstd_lib.h | awk '{print $3}' | tr '\n' '.') (upstream dev)"
         else
