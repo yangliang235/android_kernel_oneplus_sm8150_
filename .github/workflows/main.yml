@@ -5,7 +5,12 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #
 # Source   : yangliang235/android_kernel_oneplus_sm8150_ (fork of arter97's
 #            android_kernel_oneplus_sm8150), master (4.14.233, r71)
-# Defconfig: blu_spark_defconfig
+# Defconfig: oneplus7-stock_defconfig (arter97's real build config; switch
+#            WIFI_USE_ARTER97_CONFIG=0 to fall back to blu_spark_defconfig).
+#            Proven from R71's IKCFG_ST embedded config: it equals
+#            oneplus7-stock_defconfig exactly; blu differs in 173 places, incl.
+#            ABI-relevant MODVERSIONS / HZ / LOCALVERSION, which broke vendor ko
+#            symbol resolution. Feature OPTS below are appended either way.
 # Toolchain: GCC 11, the compiler the kernel's author builds this tree with (his is
 #            11.1.0; this uses the 11.4.0 cross compilers of Ubuntu 22.04) with GNU ld.
 #            Not clang: with clang-14 the tree's own stack-protector test in
@@ -219,6 +224,26 @@ jobs:
       # and accepts the ko without CRC comparison. uname/UTS_RELEASE untouched.
       # "1" (default): patch vermagic (verify WiFi after boot). "0": stock vermagic.
       FIX_WIFI_MODVERSIONS: "1"
+      # WiFi part 2: the vendor wlan.ko was built against OOS10's kernel with
+      # CONFIG_REFCOUNT_FULL=y, so it imports refcount_inc / refcount_dec /
+      # refcount_inc_not_zero / refcount_dec_and_test etc. This tree guards all of
+      # those behind "#ifdef CONFIG_REFCOUNT_FULL" in lib/refcount.c (lines 53-249);
+      # with it off they are static inlines and export no symbol, so insmod fails with
+      # "Unknown symbol refcount_inc (err 0)" even after the vermagic fix. Force it on.
+      # "1" (default): export the full refcount API; "0": leave defconfig as-is.
+      FIX_WIFI_REFCOUNT_FULL: "1"
+      # WiFi part 3: build with arter97's OWN defconfig instead of blu_spark_defconfig.
+      # Proven from the R71 boot image: its IKCFG_ST-embedded build config is
+      # byte-for-byte identical to oneplus7-stock_defconfig (0 diffs), while the
+      # user-supplied blu_spark_defconfig differs in 173 places - notably
+      # LOCALVERSION="-perf" vs empty, MODVERSIONS=y vs off and HZ=100 vs 300.
+      # The vendor wlan.ko / rmnet_perf.ko were built against arter97's config, so
+      # the symbol ABI exported by a blu-based kernel does not match what those
+      # modules import (Unknown symbol refcount_inc / jiffies_to_msecs / ... err 0).
+      # "1" (default): configure from oneplus7-stock_defconfig (arter97's real config).
+      # "0": keep blu_spark_defconfig. All the feature OPTS below are appended either
+      #     way, so f2fs / zram / execprog / governor customizations are preserved.
+      WIFI_USE_ARTER97_CONFIG: "1"
       # On-boot fstab patch for f2fs /data, reproduced from arter97's R71 kernel. The
       # ROM's /vendor/etc/fstab.qcom says "ext4"; a live-formatted f2fs /data needs it to
       # say "f2fs" before mount_all. A ramdisk script, run synchronously just before the
@@ -1764,9 +1789,19 @@ jobs:
     - name: Configure kernel
       run: |
         set -eu
-        make $KERNEL_CMDLINE $KERNEL_DEFCONFIG CC="ccache aarch64-linux-gnu-gcc"
+        # WiFi: build from arter97's OWN defconfig when requested. Proven from the
+        # R71 boot image: its IKCFG_ST-embedded config == oneplus7-stock_defconfig
+        # (0 diffs); blu_spark_defconfig differs in 173 places incl. ABI-relevant
+        # CONFIG_MODVERSIONS / CONFIG_HZ / CONFIG_LOCALVERSION. The vendor ko is
+        # built against arter97's config, so its imported symbols match that ABI.
+        DEFCONFIG="$KERNEL_DEFCONFIG"
+        if [ "$WIFI_USE_ARTER97_CONFIG" = "1" ]; then
+          DEFCONFIG="oneplus7-stock_defconfig"
+          echo "wifi: using arter97 defconfig $DEFCONFIG (blu was $KERNEL_DEFCONFIG)"
+        fi
+        make $KERNEL_CMDLINE $DEFCONFIG CC="ccache aarch64-linux-gnu-gcc"
         # Appended to out/.config directly: the last assignment wins, so options
-        # that blu_spark_defconfig leaves out or turns off are forced on here.
+        # that the base defconfig leaves out or turns off are forced on here.
         OPTS="
         CONFIG_KALLSYMS=y
         CONFIG_KALLSYMS_ALL=y
@@ -1789,6 +1824,13 @@ jobs:
         CONFIG_INCREASE_MAXIMUM_SWAPPINESS=y
         CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
         "
+        # WiFi part 2: export the full refcount API that the vendor wlan.ko imports.
+        # Without this, lib/refcount.c's "#ifdef CONFIG_REFCOUNT_FULL" block (which
+        # contains refcount_inc/dec/inc_not_zero/dec_and_test/add/...) is compiled out
+        # and insmod fails with "Unknown symbol refcount_inc (err 0)".
+        if [ "$FIX_WIFI_REFCOUNT_FULL" = "1" ]; then
+          OPTS="$OPTS CONFIG_REFCOUNT_FULL=y"
+        fi
         if [ "$ZSTD_DEV" = "1" ]; then
           OPTS="$OPTS CONFIG_CRYPTO_ZSTD=y"
         fi
@@ -1832,6 +1874,16 @@ jobs:
         # stays off; check_version() then sees crc=NULL and skips the CRC check.
         # unquoted on purpose: word splitting turns $OPTS into one argument per line
         printf '%s\n' $OPTS >> out/.config
+        # WiFi: arter97's oneplus7-stock_defconfig ships CONFIG_MODVERSIONS=y, unlike
+        # blu_spark_defconfig (off). Enabling it on this 4.14 tree + GCC 11 emits
+        # __crc_* absolute relocations and the vmlinux link fails (R_AARCH64_ABS32).
+        # The vermagic.h patch already stamps the "modversions" string flag without
+        # the CRC machinery, so force it off here; same_magic() then matches the ko's
+        # vermagic and check_version() sees crc=NULL and accepts it with no CRC check.
+        if [ "$WIFI_USE_ARTER97_CONFIG" = "1" ] && [ "$FIX_WIFI_MODVERSIONS" = "1" ]; then
+          printf '%s\n' "# CONFIG_MODVERSIONS is not set" >> out/.config
+          echo "wifi: forced CONFIG_MODVERSIONS off over arter97 defconfig (GCC11 link)"
+        fi
         # blu_spark_defconfig enables SMACK besides SELinux. In this tree sk_security is
         # not a void pointer for whichever LSM claims it first: struct sock carries SELinux's
         # own structure (include/net/sock.h: "struct sk_security_struct sk_security[1]"), so
@@ -1994,6 +2046,10 @@ jobs:
           grep -q '#define MODULE_VERMAGIC_MODVERSIONS "modversions "' include/linux/vermagic.h || { echo "vermagic modversions flag missing"; exit 1; }
           grep -q '"4.14.117-perf+"' include/linux/vermagic.h || { echo "vermagic version token not pinned to vendor 4.14.117-perf+"; exit 1; }
           echo "wifi: vermagic = '4.14.117-perf+ ... modversions', CONFIG_MODVERSIONS OFF (no CRC relocations)"
+        fi
+        if [ "$FIX_WIFI_REFCOUNT_FULL" = "1" ]; then
+          grep -q '^CONFIG_REFCOUNT_FULL=y$' out/.config || { echo "CONFIG_REFCOUNT_FULL missing - wlan.ko needs refcount_inc/dec exports"; exit 1; }
+          echo "wifi: CONFIG_REFCOUNT_FULL=y (exports refcount_inc/dec/... for wlan.ko)"
         fi
         if ! grep -q '^# CONFIG_SECURITY_SMACK is not set$' out/.config; then
           echo "CONFIG_SECURITY_SMACK is still enabled after olddefconfig - something selects it?"
