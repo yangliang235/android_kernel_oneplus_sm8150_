@@ -244,6 +244,12 @@ jobs:
       # "0": keep blu_spark_defconfig. All the feature OPTS below are appended either
       #     way, so f2fs / zram / execprog / governor customizations are preserved.
       WIFI_USE_ARTER97_CONFIG: "1"
+      # arter97's stock defconfig also enables CONFIG_MODULE_SIG_FORCE=y. The vendor
+      # wlan.ko is signed with OOS's key, which a freshly-built kernel does not trust,
+      # so modprobe fails "Required key not available" / "PKCS#7 not signed with a
+      # trusted key" even after vermagic and symbols match. Force signature checks
+      # off (blu_spark had them off). "0": keep arter97's signature enforcement.
+      FIX_WIFI_MODULE_SIG: "1"
       # On-boot fstab patch for f2fs /data, reproduced from arter97's R71 kernel. The
       # ROM's /vendor/etc/fstab.qcom says "ext4"; a live-formatted f2fs /data needs it to
       # say "f2fs" before mount_all. A ramdisk script, run synchronously just before the
@@ -1884,6 +1890,21 @@ jobs:
           printf '%s\n' "# CONFIG_MODVERSIONS is not set" >> out/.config
           echo "wifi: forced CONFIG_MODVERSIONS off over arter97 defconfig (GCC11 link)"
         fi
+        # WiFi part 3: arter97's oneplus7-stock_defconfig forces module signature
+        # verification (CONFIG_MODULE_SIG_FORCE=y). The vendor wlan.ko is signed with
+        # OOS's own key, which this freshly-built kernel does not trust, so modprobe
+        # fails with "Required key not available" / "PKCS#7 signature not signed
+        # with a trusted key" even though vermagic and symbols now match. blu_spark
+        # had CONFIG_MODULE_SIG off entirely. Turn signature enforcement off so the
+        # vendor ko loads. This only relaxes ko loading - it does not touch the
+        # kernel's own signature or verified boot.
+        if [ "$WIFI_USE_ARTER97_CONFIG" = "1" ] && [ "$FIX_WIFI_MODULE_SIG" = "1" ]; then
+          printf '%s\n' \
+            "# CONFIG_MODULE_SIG_FORCE is not set" \
+            "# CONFIG_MODULE_SIG is not set" \
+            "# CONFIG_MODULE_SIG_ALL is not set" >> out/.config
+          echo "wifi: forced module signature verification off over arter97 defconfig"
+        fi
         # Image format: arter97's oneplus7-stock_defconfig builds an UNCOMPRESSED
         # kernel with the dtb appended (BUILD_ARM64_APPENDED_DTB_IMAGE=y +
         # BUILD_ARM64_UNCOMPRESSED_KERNEL=y), which produces Image-dtb with an
@@ -2064,6 +2085,11 @@ jobs:
           grep -q '#define MODULE_VERMAGIC_MODVERSIONS "modversions "' include/linux/vermagic.h || { echo "vermagic modversions flag missing"; exit 1; }
           grep -q '"4.14.117-perf+"' include/linux/vermagic.h || { echo "vermagic version token not pinned to vendor 4.14.117-perf+"; exit 1; }
           echo "wifi: vermagic = '4.14.117-perf+ ... modversions', CONFIG_MODVERSIONS OFF (no CRC relocations)"
+        fi
+        if [ "$FIX_WIFI_MODULE_SIG" = "1" ] && [ "$WIFI_USE_ARTER97_CONFIG" = "1" ]; then
+          grep -q '^# CONFIG_MODULE_SIG_FORCE is not set$' out/.config || { echo "CONFIG_MODULE_SIG_FORCE still on - vendor ko will be rejected (Required key not available)"; exit 1; }
+          grep -q '^# CONFIG_MODULE_SIG is not set$' out/.config || { echo "CONFIG_MODULE_SIG still on - vendor ko signature will be checked"; exit 1; }
+          echo "wifi: module signature verification OFF (vendor wlan.ko will load)"
         fi
         if [ "$FIX_WIFI_REFCOUNT_FULL" = "1" ]; then
           # arch/arm64/Kconfig selects ARCH_HAS_REFCOUNT_FULL, so olddefconfig may
