@@ -25,8 +25,10 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   contrib/linux-kernel import. crypto/zstd.c (the algorithm zram
 #                   uses) and the btrfs / squashfs / f2fs users are moved to the kernel
 #                   zstd API, and CONFIG_CRYPTO_ZSTD=y. Toggle: ZSTD_DEV.
-#  2. ZRAM          CONFIG_ZRAM_DEDUP=y (arter97's crc32c dedup; CRYPTO_CRC32C and
-#                   LIBCRC32C are already on in blu_spark_defconfig, hardware
+#  2. ZRAM          Toggle: ZRAM_DEDUP, default 0 = not enabled (clean A/B for boot
+#                   hangs; the 4.14 tree can panic when dedup touches zram init).
+#                   When 1: CONFIG_ZRAM_DEDUP=y (arter97's crc32c dedup; CRYPTO_CRC32C
+#                   and LIBCRC32C are already on in blu_spark_defconfig, hardware
 #                   accelerated). use_dedup defaults to true when built in. Writeback
 #                   (backing_dev) and the "one-day idle" throttle (wb_start_mins) are
 #                   left as module params, controlled by the user's own module.
@@ -136,6 +138,10 @@ jobs:
       #   the stock tree, so this yields a clean A/B package for boot hangs / prime-core load.
       # "1": integrate Re-Kernel (network reporting) as before.
       REKERNEL: "0"
+      # "0" (default): do not enable zram crc32c dedup. It touches zram init and can
+      #   panic on this 4.14 tree -> boot stuck at recovery. Kept off for the clean A/B.
+      # "1": enable CONFIG_ZRAM_DEDUP=y as before.
+      ZRAM_DEDUP: "0"
       # Re-Kernel is taken at this upstream commit, the one the fixes further down were
       # written against. "main" follows upstream instead.
       REKERNEL_COMMIT: "ac08296174d7fb2801c0eee1084f067a34f8a0fe"
@@ -1297,7 +1303,6 @@ jobs:
         CONFIG_KALLSYMS=y
         CONFIG_KALLSYMS_ALL=y
         CONFIG_ZRAM=y
-        CONFIG_ZRAM_DEDUP=y
         CONFIG_ZRAM_WRITEBACK=y
         CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y
         CONFIG_BLK_DEV_LOOP_MIN_COUNT=128
@@ -1325,6 +1330,10 @@ jobs:
         if [ "$REKERNEL" = "1" ]; then
           OPTS="$OPTS CONFIG_REKERNEL=y CONFIG_REKERNEL_NETWORK=y CONFIG_NETFILTER=y CONFIG_NETFILTER_ADVANCED=y"
         fi
+        # zram crc32c dedup is off by default for the A/B; defconfig keeps it disabled.
+        if [ "$ZRAM_DEDUP" = "1" ]; then
+          OPTS="$OPTS CONFIG_ZRAM_DEDUP=y"
+        fi
         # Filesystem-level f2fs compression is off by default, matching arter97's own
         # kernel (blu_spark_defconfig has F2FS_FS but not F2FS_FS_COMPRESSION). A live-
         # formatted /data is a plain f2fs filesystem and needs only the stock driver.
@@ -1345,7 +1354,7 @@ jobs:
         printf '%s\n' "# CONFIG_SECURITY_SMACK is not set" >> out/.config
         make $KERNEL_CMDLINE olddefconfig CC="ccache aarch64-linux-gnu-gcc"
         REQ="
-        CONFIG_ZRAM CONFIG_ZRAM_DEDUP CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+        CONFIG_ZRAM CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
         CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL
         CONFIG_OVERLAY_FS CONFIG_NAMESPACES CONFIG_USER_NS
         CONFIG_INCREASE_MAXIMUM_SWAPPINESS CONFIG_CPU_FREQ_GOV_CONSERVATIVE
@@ -1359,6 +1368,9 @@ jobs:
         fi
         if [ "$REKERNEL" = "1" ]; then
           REQ="$REQ CONFIG_REKERNEL CONFIG_REKERNEL_NETWORK CONFIG_NETFILTER"
+        fi
+        if [ "$ZRAM_DEDUP" = "1" ]; then
+          REQ="$REQ CONFIG_ZRAM_DEDUP"
         fi
         MISSING=""
         for sym in $REQ; do
@@ -1563,12 +1575,19 @@ jobs:
           RK_FEATURE=""
           RK_LABEL=""
         fi
+        if [ "$ZRAM_DEDUP" = "1" ]; then
+          DD_FEATURE="ZRAM-DEDUP,"
+          DD_LABEL="ZRAM-DEDUP + "
+        else
+          DD_FEATURE=""
+          DD_LABEL=""
+        fi
         {
           printf 'kernel.release=%s\n' "$REL"
           printf 'kernel.version=APatch Ready Kernel OOS10\n'
           printf 'kernel.arch=arm64\n'
           printf 'build.date=%s\n' "$(date -u +%Y-%m-%d)"
-          printf 'features=%sZRAM-DEDUP,ZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE"
+          printf 'features=%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
         } > AnyKernel3/props
@@ -1581,7 +1600,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          "kernel.string=APatch Ready Kernel OOS10 (${RK_LABEL}ZRAM-DEDUP + ZRAM-ACTIME + zstd-dev + F2FS)" \
+          "kernel.string=APatch Ready Kernel OOS10 (${RK_LABEL}${DD_LABEL}ZRAM-ACTIME + zstd-dev + F2FS)" \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -1625,7 +1644,12 @@ jobs:
         else
           RK_TAG="norekernel"
         fi
-        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}-${RK_TAG}$(date +%Y%m%d).zip"
+        if [ "$ZRAM_DEDUP" = "1" ]; then
+          DD_TAG="dedup"
+        else
+          DD_TAG="nodedup"
+        fi
+        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}-${RK_TAG}-${DD_TAG}$(date +%Y%m%d).zip"
         ( cd AnyKernel3 && zip -r9 "../$ZIP" * -x README.md )
         ls -la "$ZIP"
     - name: Report build errors
