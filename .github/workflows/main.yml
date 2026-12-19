@@ -68,7 +68,9 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   flags. data.c calls two helpers (f2fs_readpage_limit,
 #                   f2fs_verity_in_progress) that this tree's f2fs.h never got with
 #                   the backport; a step adds them back with the verity-off behaviour
-#                   (no fsverity in this 4.14 tree). The flashable zip is laid out like
+#                   (no fsverity in this 4.14 tree) and drops an extra 4th argument
+#                   from compress.c's f2fs_decompress_end_io() call, which the tree's
+#                   3-argument definition rejects. The flashable zip is laid out like
 #                   a standard AnyKernel3
 #                   kernel package: Image.gz + a QCDT-format dtb + a generated props
 #                   file, alongside tools/, META-INF/, LICENSE and anykernel.sh.
@@ -1024,7 +1026,7 @@ jobs:
         print("[rekernel-fix] OK: Re-Kernel is ready to build on 4.14")
         PY
     # ===== f2fs helpers this tree lost =====
-    - name: Provide the f2fs helpers this 4.14 tree is missing
+    - name: Fix F2FS backport leftovers on this 4.14 tree
       run: |
         python3 - <<'PY'
         #!/usr/bin/env python3
@@ -1089,7 +1091,42 @@ jobs:
             if not re.search(r"static\s+inline\s+" + ret + r"\s+" + fn +
                              r"\s*\(\s*struct\s+inode\s*\*inode\s*\)", s):
                 die("f2fs.h: " + fn + " definition is missing after the edit")
-        print("[f2fs-helpers] OK: compression helpers are defined (verity off)")
+        # ---- compress.c: a call from a newer f2fs passes one argument too many ----
+        # compress.c comes from a newer f2fs where f2fs_decompress_end_io() takes
+        # (rpages, cluster_size, err, verity): f2fs.h here declares only
+        # (rpages, cluster_size, bool err), and compress.c even defines that
+        # 3-argument form itself a few lines further down. The call in
+        # f2fs_decompress_pages() still passes a 4th 'verity' argument, which is a
+        # "too many arguments" error. Drop just that trailing argument; keep 'ret'
+        # as the 3rd: the definition treats it as err, so ret==0 (success) sets
+        # PageUptodate and a failure clears it, which is the correct behaviour.
+        cp = "fs/f2fs/compress.c"
+        cs = rd(cp)
+        # whitespace-tolerant: the call spans two lines with an unknown indent
+        four = re.compile(r"f2fs_decompress_end_io\(\s*dic->rpages\s*,\s*"
+                          r"dic->cluster_size\s*,\s*ret\s*,\s*false\s*\)\s*;")
+        three = re.compile(r"f2fs_decompress_end_io\(\s*dic->rpages\s*,\s*"
+                           r"dic->cluster_size\s*,\s*ret\s*\)\s*;")
+        if four.search(cs):
+            cs, n = four.subn("f2fs_decompress_end_io(dic->rpages, "
+                              "dic->cluster_size, ret);", cs, count=1)
+            wr(cp, cs)
+            print("[f2fs-helpers] compress.c: dropped the trailing 'verity' "
+                  "argument of f2fs_decompress_end_io() (%d)" % n)
+        elif three.search(cs):
+            print("[f2fs-helpers] compress.c: call already matches the declaration")
+        else:
+            die("compress.c: neither the 4-arg nor the 3-arg "
+                "f2fs_decompress_end_io() call was found - check the backport")
+        cs = rd(cp)
+        if not three.search(cs) or four.search(cs):
+            die("compress.c: the corrected call is missing or the old call remains")
+        # the definition in this file must be the 3-argument form we now call
+        if not re.search(r"void\s+f2fs_decompress_end_io\s*\(\s*struct\s+page\s*\*\*rpages"
+                         r"\s*,\s*unsigned\s+int\s+cluster_size\s*,\s*bool\s+err\s*\)", cs):
+            die("compress.c: f2fs_decompress_end_io definition is not the expected "
+                "3-argument (rpages, cluster_size, bool err) form")
+        print("[f2fs-helpers] OK: compression helpers defined, call signature fixed")
         PY
     # ===== configure =====
     - name: Keep kallsyms to the symbols that are defined somewhere
