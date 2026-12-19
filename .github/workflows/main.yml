@@ -84,7 +84,12 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   f2fs.h never got (f2fs_readpage_limit, f2fs_verity_in_progress, with
 #                   verity off - no fsverity here) and drops an extra 4th argument from
 #                   compress.c's f2fs_decompress_end_io() call. Either way fs/f2fs/ is
-#                   compiled in the early step under the tree's strict flags.
+#                   Mounting an f2fs /data needs one more piece that a plain AK3 build
+#                   lacks: arter97's fstab live patch (commit e600a93a38). A ramdisk script
+#                   detects the f2fs magic on userdata and bind-mounts a patched fstab.qcom
+#                   (ext4 -> f2fs) over the ROM's, volatile and touching no on-disk system
+#                   file. F2FS_LIVE_PATCH=1 (default) injects that script + an init rc trigger
+#                   into the boot ramdisk; =0 leaves the ROM ramdisk untouched.
 #                   The flashable zip is laid out like a standard AnyKernel3
 #                   kernel package: Image.gz + props + (optionally) a dtb, alongside
 #                   tools/, META-INF/, LICENSE and anykernel.sh. FLASH_DTB=0 (default)
@@ -127,8 +132,9 @@ jobs:
       FLASH_DTB: "0"
       # "0" (default): f2fs is left exactly as blu_spark_defconfig ships it - plain
       #   F2FS_FS / XATTR / POSIX_ACL / SECURITY / FS_ENCRYPTION, no filesystem compression.
-      #   This is the configuration arter97's own kernel uses, and a live-formatted /data
-      #   is a plain f2fs filesystem: that combination boots.
+      #   This is the configuration arter97's own kernel uses. NOTE: the driver alone is
+      #   NOT enough to boot f2fs - arter97 also ships a ramdisk fstab live patch (see
+      #   F2FS_LIVE_PATCH below). Without that patch a live-formatted /data hangs at recovery.
       # "1": also enable F2FS filesystem-level compression (LZO / LZ4 / ZSTD). This pulls
       #   newer-backport compression code from data.c/compress.c into a 4.14 f2fs.h/super.c;
       #   it is NOT needed to mount /data and is the only f2fs difference from arter97's kernel.
@@ -141,6 +147,17 @@ jobs:
       # "0": do not enable zram crc32c dedup (kept only as an A/B toggle).
       # "1" (default): enable CONFIG_ZRAM_DEDUP=y as before.
       ZRAM_DEDUP: "1"
+      # Boot-time fstab live patch for f2fs /data, ported from arter97 (commit e600a93a38).
+      # arter97's kernel mounts an f2fs /data only because a ramdisk script detects the f2fs
+      # magic on userdata and bind-mounts a patched /vendor/etc/fstab.qcom (ext4 -> f2fs).
+      # A plain AK3 build keeps the ROM ramdisk and never had that script, so a live-formatted
+      # f2fs /data fails to mount -> boot hangs at recovery. This injects a minimal, self-
+      # contained version into the boot ramdisk: a detection script + an init rc trigger.
+      # It touches no file under /system or /vendor on disk (bind mount only) and is lost
+      # when another kernel is flashed - i.e. volatile, exactly like arter97's approach.
+      # "1" (default): inject the fstab live patch into the boot ramdisk.
+      # "0": leave the ROM ramdisk untouched (plain AK3 behaviour).
+      F2FS_LIVE_PATCH: "1"
       # Re-Kernel is taken at this upstream commit, the one the fixes further down were
       # written against. "main" follows upstream instead.
       REKERNEL_COMMIT: "ac08296174d7fb2801c0eee1084f067a34f8a0fe"
@@ -1656,12 +1673,85 @@ jobs:
           printf 'kernel.version=APatch Ready Kernel OOS10\n'
           printf 'kernel.arch=arm64\n'
           printf 'build.date=%s\n' "$(date -u +%Y-%m-%d)"
-          printf 'features=%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE"
+          if [ "$F2FS_LIVE_PATCH" = "1" ]; then FF_FEATURE="F2FS-LIVE,"; else FF_FEATURE=""; fi
+          printf 'features=%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
         } > AnyKernel3/props
 
-        # 4) anykernel.sh: flash_boot takes Image.gz as the kernel and `dtb` as the dt segment
+        # 4) f2fs /data boot fix: arter97-style fstab live patch, injected into the boot ramdisk.
+        #    This is the missing half of f2fs support. blu_spark_defconfig has the f2fs driver,
+        #    but OOS boots /data from /vendor/etc/fstab.qcom which says "ext4". After the
+        #    live-formatter turns userdata into f2fs, the ROM tries to mount it as ext4 and
+        #    boot hangs at recovery. arter97 fixes it with a ramdisk script (commit e600a93a38)
+        #    that detects the f2fs magic and bind-mounts a patched fstab. We reproduce that
+        #    here, minimally: a detection script plus an init rc trigger, both dropped into
+        #    AnyKernel3/ramdisk/ so AK3 packs them into the boot ramdisk.
+        #    Nothing under /system or /vendor is written on disk: the patched fstab lives in
+        #    /dev and is bind-mounted over the vendor file for this boot only (volatile).
+        if [ "$F2FS_LIVE_PATCH" = "1" ]; then
+          mkdir -p AnyKernel3/ramdisk
+          # NOTE: heredoc body is indented to the YAML block level; YAML strips that
+          # indentation before the shell sees it, so the file content stays column-0.
+          cat > AnyKernel3/ramdisk/f2fs_fstab_patch.sh <<'F2FS_PATCH_EOF'
+        #!/vendor/bin/sh
+        # arter97-style fstab live patch (commit e600a93a38), reduced to the f2fs part only.
+        # Runs on sys.boot_completed; /vendor is mounted by then. Bind-mount only: no disk edit.
+        exec > /dev/kmsg 2>&1
+
+        # Only act if the ROM fstab does not already know about f2fs (idempotent).
+        if grep -v '#' /vendor/etc/fstab.qcom | grep -q f2fs; then
+          exit 0
+        fi
+
+        # ECD18g== is the f2fs magic (0xF2F52010) little-endian, superblock offset 1024.
+        UD=/dev/block/platform/soc/1d84000.ufshc/by-name/userdata
+        [ -e "$UD" ] || UD=/dev/block/by-name/userdata
+        MAGIC=$(dd if="$UD" bs=4 skip=256 count=1 2>/dev/null | base64)
+        [ "$MAGIC" = "ECD18g==" ] || exit 0
+
+        # Rewrite the /data line ext4 -> f2fs with arter97's mount flags, into /dev (tmpfs).
+        NEWLINE=$(grep ext4 /vendor/etc/fstab.qcom | grep /data | grep -v '#' | while read a b c d e; do echo "$a $b f2fs noatime,nosuid,nodev,discard,fsync_mode=nobarrier latemount,wait,check,encryptable=ice,wrappedkey,keydirectory=/metadata/vold/metadata_encryption,quota,formattable,reservedsize=128M"; done)
+        sed -e "s@/dev/block/bootdevice/by-name/userdata.*@$NEWLINE@g" /vendor/etc/fstab.qcom | uniq > /dev/fstab.qcom
+        chmod 644 /dev/fstab.qcom
+
+        # Volatile overlay: the ROM's on-disk fstab.qcom is never modified.
+        mount --bind /dev/fstab.qcom /vendor/etc/fstab.qcom
+        chcon u:object_r:vendor_configs_file:s0 /vendor/etc/fstab.qcom
+        echo "f2fs-fstab: patched /vendor/etc/fstab.qcom for f2fs /data"
+        F2FS_PATCH_EOF
+          chmod 0755 AnyKernel3/ramdisk/f2fs_fstab_patch.sh
+
+          # Trigger: Android init only loads rc files imported by init.rc, so a new
+          # init.f2fs.rc would be ignored. Instead we keep the trigger snippet in the
+          # patch/ folder and append_file it into init.rc inside anykernel.sh below.
+          # The marker "# f2fs-fstab-patch" makes the append idempotent.
+          mkdir -p AnyKernel3/patch
+          cat > AnyKernel3/patch/f2fs_init.rc <<'F2FS_RC_EOF'
+        # f2fs-fstab-patch
+        on property:sys.boot_completed=1
+            exec u:r:init:s0 root root -- /vendor/bin/sh /f2fs_fstab_patch.sh
+        F2FS_RC_EOF
+          echo "f2fs-fstab: prepared f2fs_fstab_patch.sh + f2fs_init.rc trigger"
+        else
+          echo "f2fs-fstab: F2FS_LIVE_PATCH=0 - leaving ROM ramdisk untouched"
+        fi
+
+        # 5) anykernel.sh: Image.gz is the kernel; `dtb` is the dt segment when present.
+        #    To inject files from AnyKernel3/ramdisk/ we must unpack AND repack the ramdisk,
+        #    i.e. dump_boot + write_boot (split_boot + flash_boot skip the ramdisk entirely).
+        #    With the patch off we keep the original split/flash pair so behaviour is unchanged.
+        if [ "$F2FS_LIVE_PATCH" = "1" ]; then
+          AK_DUMP="dump_boot;"
+          AK_WRITE="write_boot;"
+          # After dump_boot: fix perms, then append the trigger into the ramdisk's
+          # init.rc (idempotent via marker). append_file's patch dir is $home/patch.
+          AK_PERMS="set_perm 0 0 0755 \$ramdisk/f2fs_fstab_patch.sh; if ! grep -q 'f2fs-fstab-patch' \$ramdisk/init.rc 2>/dev/null; then cat \$patch/f2fs_init.rc >> \$ramdisk/init.rc; fi;"
+        else
+          AK_DUMP="split_boot;"
+          AK_WRITE="flash_boot;"
+          AK_PERMS=""
+        fi
         printf '%s\n' \
           '### AnyKernel3 Ramdisk Mod Script' \
           '## osm0sis @ xda-developers' \
@@ -1696,9 +1786,9 @@ jobs:
           '' \
           '. tools/ak3-core.sh;' \
           '' \
-          'split_boot;' \
-          '' \
-          'flash_boot;' \
+          "$AK_DUMP" \
+          "$AK_PERMS" \
+          "$AK_WRITE" \
           '## end boot install' \
           > AnyKernel3/anykernel.sh
         # Suffix the name so the dt / no-dt and rekernel / no-rekernel A/B builds
@@ -1718,7 +1808,12 @@ jobs:
         else
           DD_TAG="nodedup"
         fi
-        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}-${RK_TAG}-${DD_TAG}$(date +%Y%m%d).zip"
+        if [ "$F2FS_LIVE_PATCH" = "1" ]; then
+          F2FS_TAG="f2fslive"
+        else
+          F2FS_TAG="nof2fslive"
+        fi
+        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}-${RK_TAG}-${DD_TAG}-${F2FS_TAG}$(date +%Y%m%d).zip"
         ( cd AnyKernel3 && zip -r9 "../$ZIP" * -x README.md )
         ls -la "$ZIP"
     - name: Report build errors
