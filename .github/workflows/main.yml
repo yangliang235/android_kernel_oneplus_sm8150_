@@ -56,6 +56,11 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   such governor) and ramps frequency with load. schedutil is already the ROM's
 #                   runtime on-boot governor, so it is not used as the compile-time default here.
 #                   Set DEFAULT_GOVERNOR=performance to keep the stock locked default.
+#  5b. brain        OnePlus' vendor.oneplus.hardware.brain@1.0-service force-boosts cpu7 to
+#                   max on every screen-on. arter97's ramdisk kills it; a plain AK3 build
+#                   keeps the ROM ramdisk and does not. DISABLE_BRAIN (default on) injects a
+#                   ramdisk script that bind-mounts an empty file over the service and kills
+#                   it - volatile, no on-disk change. Set DISABLE_BRAIN=0 to keep it running.
 #  6. stock tree    blu_spark_defconfig enables two things that cannot be built in this
 #                   tree as it is: SMACK (switched off here - the tree's socket security
 #                   field is SELinux's own structure, so SMACK's socket hooks do not
@@ -174,6 +179,15 @@ jobs:
       # "1" (default): inject the fstab live patch into the boot ramdisk.
       # "0": leave the ROM ramdisk untouched (plain AK3 behaviour).
       F2FS_LIVE_PATCH: "1"
+      # OnePlus' vendor.oneplus.hardware.brain@1.0-service force-boosts the prime
+      # (cpu7) cluster to max frequency whenever the screen is on. arter97's official
+      # ramdisk kills it (mount --bind an empty file over its binary + killall -9),
+      # which is why the stock kernel does not sit at max on the big core. A plain AK3
+      # build keeps the ROM ramdisk and never does this. This injects only that one
+      # tweak, volatile (bind mount, nothing written to disk), reversible via this flag.
+      # "1" (default): disable the brain service in the boot ramdisk.
+      # "0": leave the brain service alone.
+      DISABLE_BRAIN: "1"
       # Re-Kernel is taken at this upstream commit, the one the fixes further down were
       # written against. "main" follows upstream instead.
       REKERNEL_COMMIT: "ac08296174d7fb2801c0eee1084f067a34f8a0fe"
@@ -1806,8 +1820,9 @@ jobs:
           printf 'kernel.arch=arm64\n'
           printf 'build.date=%s\n' "$(date -u +%Y-%m-%d)"
           if [ "$F2FS_LIVE_PATCH" = "1" ]; then FF_FEATURE="F2FS-LIVE,"; else FF_FEATURE=""; fi
+          if [ "$DISABLE_BRAIN" = "1" ]; then BR_FEATURE="NO-BRAIN,"; else BR_FEATURE=""; fi
           GOV_FEATURE="GOV-$(echo "$DEFAULT_GOVERNOR" | tr '[:lower:]' '[:upper:]'),"
-          printf 'features=%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE" "$GOV_FEATURE"
+          printf 'features=%s%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE" "$BR_FEATURE" "$GOV_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
         } > AnyKernel3/props
@@ -1870,16 +1885,59 @@ jobs:
           echo "f2fs-fstab: F2FS_LIVE_PATCH=0 - leaving ROM ramdisk untouched"
         fi
 
+        # 4b) Disable OnePlus' brain service, which force-boosts cpu7 to max whenever the
+        #     screen is on. Ported from arter97's ramdisk post_boot.sh: bind-mount an empty
+        #     file over the service binary, then kill it, so even if init restarts it the
+        #     process executes an empty file and cannot boost. Volatile (bind mount only),
+        #     nothing under /vendor is written on disk. Reversible via DISABLE_BRAIN.
+        if [ "$DISABLE_BRAIN" = "1" ]; then
+          mkdir -p AnyKernel3/ramdisk AnyKernel3/patch
+          cat > AnyKernel3/ramdisk/disable_brain.sh <<'BRAIN_EOF'
+        #!/vendor/bin/sh
+        # Disable OnePlus brain service (arter97 post_boot.sh behaviour). The brain HAL
+        # pushes the prime cluster to max frequency on every screen-on. Bind-mounting an
+        # empty file over its binary means an init restart just runs an empty program.
+        exec > /dev/kmsg 2>&1
+        BRAIN=/vendor/bin/hw/vendor.oneplus.hardware.brain@1.0-service
+        if [ -e "$BRAIN" ]; then
+          : > /dev/.brain_stub
+          chmod 000 /dev/.brain_stub
+          mount --bind /dev/.brain_stub "$BRAIN" 2>/dev/null
+          chcon u:object_r:vendor_file:s0 "$BRAIN" 2>/dev/null
+          killall -9 vendor.oneplus.hardware.brain@1.0-service 2>/dev/null
+          echo "brain-tweak: disabled vendor.oneplus.hardware.brain@1.0-service"
+        else
+          echo "brain-tweak: brain service binary not found; nothing to do"
+        fi
+        BRAIN_EOF
+          chmod 0755 AnyKernel3/ramdisk/disable_brain.sh
+
+          cat > AnyKernel3/patch/brain_init.rc <<'BRAIN_RC_EOF'
+        # brain-tweak
+        on property:sys.boot_completed=1
+            exec u:r:init:s0 root root -- /vendor/bin/sh /disable_brain.sh
+        BRAIN_RC_EOF
+          echo "brain-tweak: prepared disable_brain.sh + brain_init.rc trigger"
+        else
+          echo "brain-tweak: DISABLE_BRAIN=0 - leaving brain service alone"
+        fi
+
         # 5) anykernel.sh: Image.gz is the kernel; `dtb` is the dt segment when present.
         #    To inject files from AnyKernel3/ramdisk/ we must unpack AND repack the ramdisk,
         #    i.e. dump_boot + write_boot (split_boot + flash_boot skip the ramdisk entirely).
         #    With the patch off we keep the original split/flash pair so behaviour is unchanged.
-        if [ "$F2FS_LIVE_PATCH" = "1" ]; then
+        # Any ramdisk injection requires unpack+repack (dump_boot/write_boot).
+        if [ "$F2FS_LIVE_PATCH" = "1" ] || [ "$DISABLE_BRAIN" = "1" ]; then
           AK_DUMP="dump_boot;"
           AK_WRITE="write_boot;"
-          # After dump_boot: fix perms, then append the trigger into the ramdisk's
-          # init.rc (idempotent via marker). append_file's patch dir is $home/patch.
-          AK_PERMS="set_perm 0 0 0755 \$ramdisk/f2fs_fstab_patch.sh; if ! grep -q 'f2fs-fstab-patch' \$ramdisk/init.rc 2>/dev/null; then cat \$patch/f2fs_init.rc >> \$ramdisk/init.rc; fi;"
+          AK_PERMS=""
+          # Fix perms and append each trigger into the ramdisk's init.rc, idempotent by marker.
+          if [ "$F2FS_LIVE_PATCH" = "1" ]; then
+            AK_PERMS="$AK_PERMS set_perm 0 0 0755 \$ramdisk/f2fs_fstab_patch.sh; if ! grep -q 'f2fs-fstab-patch' \$ramdisk/init.rc 2>/dev/null; then cat \$patch/f2fs_init.rc >> \$ramdisk/init.rc; fi;"
+          fi
+          if [ "$DISABLE_BRAIN" = "1" ]; then
+            AK_PERMS="$AK_PERMS set_perm 0 0 0755 \$ramdisk/disable_brain.sh; if ! grep -q 'brain-tweak' \$ramdisk/init.rc 2>/dev/null; then cat \$patch/brain_init.rc >> \$ramdisk/init.rc; fi;"
+          fi
         else
           AK_DUMP="split_boot;"
           AK_WRITE="flash_boot;"
