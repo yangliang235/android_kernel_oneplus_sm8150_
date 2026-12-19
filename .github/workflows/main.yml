@@ -1523,6 +1523,16 @@ jobs:
         if [ "$ZRAM_DEDUP" = "1" ]; then
           OPTS="$OPTS CONFIG_ZRAM_DEDUP=y"
         fi
+        # arter97's real f2fs mechanism: init/execprog.c injects the post_boot.sh
+        # (compiled from init/execprog.h, already present in this fork) into userspace
+        # and runs it via call_usermodehelper once property_service appears. That script
+        # does the f2fs magic detection + fstab bind-mount + governor + brain - the exact
+        # logic that makes arter97's R71 boot f2fs. blu_spark_defconfig omits these three
+        # symbols, so without them the whole mechanism is dead code and f2fs /data never
+        # gets its fstab patched (the Magisk boot has no standalone init.rc to patch).
+        if [ "$F2FS_LIVE_PATCH" = "1" ]; then
+          OPTS="$OPTS CONFIG_EXECPROG=y CONFIG_EXECPROG_DST=\"/dev/execprog\" CONFIG_EXECPROG_WAIT_FOR=\"/dev/socket/property_service\""
+        fi
         # Filesystem-level f2fs compression is off by default, matching arter97's own
         # kernel (blu_spark_defconfig has F2FS_FS but not F2FS_FS_COMPRESSION). A live-
         # formatted /data is a plain f2fs filesystem and needs only the stock driver.
@@ -1596,6 +1606,9 @@ jobs:
         if [ "$F2FS_COMPRESSION" = "1" ]; then
           REQ="$REQ CONFIG_F2FS_FS_COMPRESSION CONFIG_F2FS_FS_ZSTD"
         fi
+        if [ "$F2FS_LIVE_PATCH" = "1" ]; then
+          REQ="$REQ CONFIG_EXECPROG"
+        fi
         if [ "$REKERNEL" = "1" ]; then
           REQ="$REQ CONFIG_REKERNEL CONFIG_REKERNEL_NETWORK CONFIG_NETFILTER"
         fi
@@ -1609,6 +1622,11 @@ jobs:
         if [ -n "$MISSING" ]; then
           echo "These options did not make it into the configuration:$MISSING"
           exit 1
+        fi
+        if [ "$F2FS_LIVE_PATCH" = "1" ]; then
+          grep -q '^CONFIG_EXECPROG_DST="/dev/execprog"$' out/.config || { echo "EXECPROG_DST missing"; exit 1; }
+          grep -q '^CONFIG_EXECPROG_WAIT_FOR="/dev/socket/property_service"$' out/.config || { echo "EXECPROG_WAIT_FOR missing"; exit 1; }
+          echo "execprog: f2fs post_boot injector enabled (arter97 mechanism)"
         fi
         if ! grep -q '^# CONFIG_SECURITY_SMACK is not set$' out/.config; then
           echo "CONFIG_SECURITY_SMACK is still enabled after olddefconfig - something selects it?"
