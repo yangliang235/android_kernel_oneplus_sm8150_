@@ -5,13 +5,16 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #
 # Source   : yangliang235/android_kernel_oneplus_sm8150_ (fork of arter97's
 #            android_kernel_oneplus_sm8150), master (4.14.233, r71)
-# Defconfig: blu_spark_defconfig. The arter97 route (WIFI_USE_ARTER97_CONFIG=1,
-#            oneplus7-stock_defconfig) was tried first but its MODVERSIONS=y /
-#            MODULE_SIG_FORCE=y kept the vendor wlan.ko from loading; blu ships
-#            both OFF. Verified on device: the author's stock R71 kernel boots
-#            and shows WiFi on, and R71's symbols are the same set this tree
-#            exports, so symbols were never the blocker. Feature OPTS below are
-#            appended either way. vermagic is pinned to the vendor ko's
+# Defconfig: oneplus7-stock_defconfig (arter97's real build config; set
+#            WIFI_USE_ARTER97_CONFIG=0 to fall back to blu_spark_defconfig).
+#            Proven from R71's IKCFG_ST embedded config: it equals
+#            oneplus7-stock_defconfig exactly; blu differs in 173 ABI-relevant
+#            places. Device testing with a blu-built kernel showed wlan.ko
+#            failing with "Unknown symbol refcount_inc / jiffies_to_msecs / ...",
+#            while the author's stock R71 (arter97 config) loads it fine - so the
+#            ko's symbol ABI follows the arter97 config. MODVERSIONS / module
+#            signature are forced OFF on top of it (GCC11 link + vendor key).
+#            Feature OPTS below are appended either way. vermagic is pinned to the vendor ko's
 #            4.14.117-perf+ ... modversions string regardless of defconfig.
 # Toolchain: GCC 11, the compiler the kernel's author builds this tree with (his is
 #            11.1.0; this uses the 11.4.0 cross compilers of Ubuntu 22.04) with GNU ld.
@@ -215,6 +218,21 @@ jobs:
       # "1" (default): port manual writeback, disable auto writeback.
       # "0": keep the stock arter97 auto-writeback behaviour (nodes stay no-ops).
       MANUAL_WRITEBACK: "1"
+      # Boot-time zram enable: CONFIG_ZRAM=y is only the driver; on this dynamic-
+      # partition ROM the stock post_boot.sh cannot find a backing device, so zram
+      # is left disabled (SwapTotal=0, disksize=0). This injects a volatile ramdisk
+      # script that brings zram0 up at boot with the chosen compressor and size.
+      # Nothing under /system or /vendor is written on disk (init.rc trigger only).
+      # "1" (default): enable zram at boot. "0": leave zram disabled as stock.
+      ZRAM_ENABLE: "1"
+      # zram compressor. lz4 = fastest decode / lowest latency (recommended for
+      # swap). Must be one of the algorithms this kernel lists in comp_algorithm.
+      ZRAM_COMP_ALG: "lz4"
+      # zram disksize in MB for the BOOT-TIME DEFAULT only: 4096 (4GB). This just
+      # guarantees zram is ON at boot with lz4; the Magisk zram_writeback module
+      # started later still reconfigures it (its own size + backing_dev + writeback),
+      # so this value must stay small and must not fight the module.
+      ZRAM_SIZE_MB: "4096"
       # WiFi: match the vendor wlan.ko's vermagic byte-for-byte by patching
       # include/linux/vermagic.h: stamp "modversions" AND pin the version token to
       # 4.14.117-perf+. The vendor ko is built for 4.14.117-perf+; this tree is
@@ -234,18 +252,19 @@ jobs:
       # "Unknown symbol refcount_inc (err 0)" even after the vermagic fix. Force it on.
       # "1" (default): export the full refcount API; "0": leave defconfig as-is.
       FIX_WIFI_REFCOUNT_FULL: "1"
-      # WiFi part 3: choose the defconfig. The arter97 route (=1,
-      # oneplus7-stock_defconfig) was tried first; it carries MODVERSIONS=y and
-      # MODULE_SIG_FORCE=y, which reject the vendor wlan.ko, and drove two CI
-      # build failures. Device verification showed the author's stock R71 kernel
-      # (built from that same defconfig) boots with WiFi on while exporting the
-      # very same symbol set this tree does - so symbols were never the blocker.
-      # blu_spark_defconfig ships MODVERSIONS / MODULE_SIG OFF, removing both
-      # blockers at the source. vermagic is pinned to the vendor ko's string in
-      # either case. Feature OPTS below are appended to both configs.
-      # "0" (default): blu_spark_defconfig.
-      # "1": oneplus7-stock_defconfig (arter97's real config, kept as an A/B toggle).
-      WIFI_USE_ARTER97_CONFIG: "0"
+      # WiFi part 3: choose the defconfig. Device testing with a blu-built kernel
+      # (this route) showed wlan.ko failing to load with "Unknown symbol
+      # refcount_inc / cnss_set_fw_version / jiffies_to_msecs / __msecs_to_jiffies /
+      # __usecs_to_jiffies / ns_to_timespec (err 0)" and load_wlan_driver exiting 1,
+      # even though vermagic and module signature are both fine. The author's stock
+      # R71 kernel loads the same ko, and its IKCFG config equals
+      # oneplus7-stock_defconfig (blu differs in 173 places, incl. HZ=300 vs 100) -
+      # so the ko's symbol ABI follows the arter97 config. MODVERSIONS=y and
+      # MODULE_SIG_FORCE=y in that config are forced OFF below (GCC11 link + vendor
+      # key); vermagic is pinned either way; Feature OPTS are appended to both.
+      # "1" (default): oneplus7-stock_defconfig (arter97's real config).
+      # "0": blu_spark_defconfig (kept as an A/B toggle).
+      WIFI_USE_ARTER97_CONFIG: "1"
       # arter97's stock defconfig also enables CONFIG_MODULE_SIG_FORCE=y. The vendor
       # wlan.ko is signed with OOS's key, which a freshly-built kernel does not trust,
       # so modprobe fails "Required key not available" / "PKCS#7 not signed with a
@@ -1842,6 +1861,13 @@ jobs:
         if [ "$ZSTD_DEV" = "1" ]; then
           OPTS="$OPTS CONFIG_CRYPTO_ZSTD=y"
         fi
+        # zram boot-time enable: make sure the chosen compressor is actually built into
+        # the kernel (CONFIG_CRYPTO_LZ4 is off in both defconfigs). Without this the
+        # runtime `echo lz4 > comp_algorithm` would be rejected. Only lz4 is forced;
+        # lzo/lzo-rle/zstd remain as the defconfig already provides them.
+        if [ "$ZRAM_ENABLE" = "1" ] && [ "$ZRAM_COMP_ALG" = "lz4" ]; then
+          OPTS="$OPTS CONFIG_CRYPTO_LZ4=y"
+        fi
         # Re-Kernel is only configured when it was actually integrated. Its Kconfig
         # symbols do not exist when the driver was not copied in, so leaving these
         # in would be dropped by olddefconfig and fail the REQ check below.
@@ -2082,6 +2108,9 @@ jobs:
         "
         if [ "$ZSTD_DEV" = "1" ]; then
           REQ="$REQ CONFIG_CRYPTO_ZSTD CONFIG_ZSTD_COMPRESS CONFIG_ZSTD_DECOMPRESS CONFIG_ZSTD_COMMON"
+        fi
+        if [ "$ZRAM_ENABLE" = "1" ] && [ "$ZRAM_COMP_ALG" = "lz4" ]; then
+          REQ="$REQ CONFIG_CRYPTO_LZ4"
         fi
         if [ "$F2FS_COMPRESSION" = "1" ]; then
           REQ="$REQ CONFIG_F2FS_FS_COMPRESSION CONFIG_F2FS_FS_ZSTD"
@@ -2362,7 +2391,8 @@ jobs:
           if [ "$F2FS_LIVE_PATCH" = "1" ]; then FF_FEATURE="F2FS-LIVE,"; else FF_FEATURE=""; fi
           if [ "$DISABLE_BRAIN" = "1" ]; then BR_FEATURE="NO-BRAIN,"; else BR_FEATURE=""; fi
           GOV_FEATURE="GOV-$(echo "$DEFAULT_GOVERNOR" | tr '[:lower:]' '[:upper:]'),"
-          printf 'features=%s%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE" "$BR_FEATURE" "$GOV_FEATURE"
+          if [ "$ZRAM_BOOT" = "1" ]; then ZR_FEATURE="ZRAM-${ZRAM_COMP_ALG}-${ZRAM_SIZE_MB}M,"; else ZR_FEATURE=""; fi
+          printf 'features=%s%s%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE" "$BR_FEATURE" "$GOV_FEATURE" "$ZR_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
         } > AnyKernel3/props
@@ -2551,18 +2581,93 @@ jobs:
         else
           echo "gov-tweak: no runtime override (governor empty or schedutil)"
         fi
-        
+
+        # 4d) Bring zram up at boot with the chosen compressor (lz4) and size.
+        #     CONFIG_ZRAM=y only provides the driver: on this dynamic-partition ROM the
+        #     stock post_boot.sh cannot pick a backing device and leaves zram disabled
+        #     (SwapTotal=0, disksize=0). This volatile ramdisk script sets the algorithm
+        #     (while disksize is still 0 - it cannot change once zram is sized), writes
+        #     disksize, mkswap + swapon. It runs at boot_completed (so /vendor is mounted),
+        #     after a short delay to win the race with the ROM's own post_boot.sh zram
+        #     setup, which it tears down first. Nothing is written to /system or /vendor
+        #     on disk - only sysfs and the boot ramdisk's init.rc trigger.
+        ZRAM_BOOT=0
+        if [ "$ZRAM_ENABLE" = "1" ]; then
+          ZRAM_BOOT=1
+          ZRAM_BYTES=$((ZRAM_SIZE_MB * 1024 * 1024))
+          mkdir -p AnyKernel3/ramdisk AnyKernel3/patch
+          cat > AnyKernel3/ramdisk/enable_zram.sh <<'ZRAM_EOF'
+        #!/vendor/bin/sh
+        # Enable zram at boot with a fixed compressor. Volatile: sysfs only.
+        exec > /dev/kmsg 2>&1
+        ZRAM=/sys/block/zram0
+        ALG=__ZRAM_ALG__
+        SIZE=__ZRAM_SIZE__
+
+        # boot_completed fires before the ROM's post_boot.sh finishes setting up zram;
+        # give it a moment so our setup wins the race instead of being overwritten.
+        sleep 5
+
+        # Wait for zram0 to appear.
+        w=0
+        while [ ! -d "$ZRAM" ] && [ $w -lt 20 ]; do
+          sleep 1
+          w=$((w + 1))
+        done
+        [ -d "$ZRAM" ] || exit 0
+
+        # If the ROM already swapped zram on (with its own lzo + small size), tear it
+        # down: comp_algorithm and disksize can only change while zram is offline.
+        if grep -q zram /proc/swaps; then
+          swapoff /dev/block/zram0 2>/dev/null
+        fi
+        echo 0 > "$ZRAM/disksize" 2>/dev/null
+
+        # comp_algorithm must be set before disksize != 0.
+        if grep -qw "$ALG" "$ZRAM/comp_algorithm" 2>/dev/null; then
+          echo "$ALG" > "$ZRAM/comp_algorithm" 2>/dev/null || exit 0
+        fi
+        echo "$SIZE" > "$ZRAM/disksize" 2>/dev/null || exit 0
+        mkswap /dev/block/zram0 >/dev/null 2>&1 || exit 0
+        swapon /dev/block/zram0 2>/dev/null || exit 0
+        echo "zram-enable: alg=$(cat $ZRAM/comp_algorithm) size=$(cat $ZRAM/disksize) swap=$(grep zram /proc/swaps)"
+        ZRAM_EOF
+          sed -i -e "s/__ZRAM_ALG__/$ZRAM_COMP_ALG/" -e "s/__ZRAM_SIZE__/$ZRAM_BYTES/" AnyKernel3/ramdisk/enable_zram.sh
+          chmod 0755 AnyKernel3/ramdisk/enable_zram.sh
+
+          cat > AnyKernel3/patch/zram_init.rc <<'ZRAM_RC_EOF'
+        # zram-enable: bring zram up with lz4, after /vendor is mounted
+        on property:sys.boot_completed=1
+            exec_background u:r:init:s0 root root -- /vendor/bin/sh /enable_zram.sh
+        ZRAM_RC_EOF
+
+          cat > AnyKernel3/patch/zram_flash.sh <<'ZRAM_FLASH_EOF'
+        # Flash-time wiring for boot-time zram enable.
+        set_perm 0 0 0755 "$ramdisk/enable_zram.sh"
+        if ! grep -q 'zram-enable' "$ramdisk/init.rc" 2>/dev/null; then
+          cat "$patch/zram_init.rc" >> "$ramdisk/init.rc"
+        fi
+        ui_print "- zram-enable: __ZRAM_ALG__, __ZRAM_SIZE_MB__MB at boot"
+        ZRAM_FLASH_EOF
+          chmod 0755 AnyKernel3/patch/zram_flash.sh
+          sed -i -e "s/__ZRAM_ALG__/$ZRAM_COMP_ALG/" -e "s/__ZRAM_SIZE_MB__/$ZRAM_SIZE_MB/" AnyKernel3/patch/zram_flash.sh
+          echo "zram-enable: prepared boot-time zram ($ZRAM_COMP_ALG, ${ZRAM_SIZE_MB}MB)"
+        else
+          echo "zram-enable: ZRAM_ENABLE=0 - leaving zram disabled"
+        fi
+
         # 5) anykernel.sh: Image.gz is the kernel; `dtb` is the dt segment when present.
         #    To inject files from AnyKernel3/ramdisk/ we must unpack AND repack the ramdisk,
         #    i.e. dump_boot + write_boot (split_boot + flash_boot skip the ramdisk entirely).
         #    With the patch off we keep the original split/flash pair so behaviour is unchanged.
         # Any ramdisk injection requires unpack+repack (dump_boot/write_boot).
-        if [ "$F2FS_LIVE_PATCH" = "1" ] || [ "$DISABLE_BRAIN" = "1" ] || [ "$GOV_OVERRIDE" = "1" ]; then
+        if [ "$F2FS_LIVE_PATCH" = "1" ] || [ "$DISABLE_BRAIN" = "1" ] || [ "$GOV_OVERRIDE" = "1" ] || [ "$ZRAM_BOOT" = "1" ]; then
           AK_DUMP="dump_boot;"
           AK_WRITE="write_boot;"
           AK_F2FS=""
           AK_PERMS=""
           AK_GOV=""
+          AK_ZRAM=""
           # f2fs fstab is applied while flashing, before write_boot repacks the ramdisk.
           if [ "$F2FS_LIVE_PATCH" = "1" ]; then
             AK_F2FS=". \$patch/f2fs_flash.sh;"
@@ -2575,12 +2680,17 @@ jobs:
           if [ "$GOV_OVERRIDE" = "1" ]; then
             AK_GOV=". \$patch/gov_flash.sh;"
           fi
+          # Boot-time zram enable, applied at flash time before repack.
+          if [ "$ZRAM_BOOT" = "1" ]; then
+            AK_ZRAM=". \$patch/zram_flash.sh;"
+          fi
         else
           AK_DUMP="split_boot;"
           AK_WRITE="flash_boot;"
           AK_F2FS=""
           AK_PERMS=""
           AK_GOV=""
+          AK_ZRAM=""
         fi
         printf '%s\n' \
           '### AnyKernel3 Ramdisk Mod Script' \
@@ -2619,6 +2729,7 @@ jobs:
           "$AK_DUMP" \
           "$AK_F2FS" \
           "$AK_GOV" \
+          "$AK_ZRAM" \
           "$AK_PERMS" \
           "$AK_WRITE" \
           '## end boot install' \
