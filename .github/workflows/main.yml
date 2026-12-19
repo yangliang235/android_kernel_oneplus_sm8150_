@@ -1840,16 +1840,31 @@ jobs:
           # indentation before the shell sees it, so the file content stays column-0.
           cat > AnyKernel3/patch/f2fs_flash.sh <<'F2FS_FLASH_EOF'
         # f2fs-fstab-patch: applied by anykernel.sh at flash time, before boot.
+        # If /vendor is not mounted yet (some recoveries), mount it read-only first.
         F2FS_SRC=""
         for f in /vendor/etc/fstab.qcom /system/vendor/etc/fstab.qcom; do
           if [ -f "$f" ]; then F2FS_SRC="$f"; break; fi
         done
         if [ -z "$F2FS_SRC" ]; then
-          ui_print "! f2fs-fstab: source fstab not found; patch skipped"
-          return 0
+          mkdir -p /vendor
+          SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null)
+          for v in "/dev/block/bootdevice/by-name/vendor$SLOT" \
+                   /dev/block/bootdevice/by-name/vendor_a \
+                   /dev/block/bootdevice/by-name/vendor_b \
+                   /dev/block/bootdevice/by-name/vendor; do
+            [ -e "$v" ] || continue
+            mount -o ro "$v" /vendor 2>/dev/null || continue
+            if [ -f /vendor/etc/fstab.qcom ]; then
+              F2FS_SRC=/vendor/etc/fstab.qcom
+              break
+            fi
+          done
+        fi
+        if [ -z "$F2FS_SRC" ]; then
+          abort "! f2fs-fstab: could not read vendor fstab; flashing aborted"
         fi
 
-        F2FS_DST="$ramdisk/fstab.f2fs.qcom"
+        F2FS_DST="$RAMDISK/fstab.f2fs.qcom"
         awk '
           /^[[:space:]]*#/ { print; next }
           $2 == "/data" {
@@ -1860,9 +1875,8 @@ jobs:
         ' "$F2FS_SRC" > "$F2FS_DST"
 
         if ! grep -q ' /data f2fs ' "$F2FS_DST"; then
-          ui_print "! f2fs-fstab: no /data entry in source fstab; patch skipped"
           rm -f "$F2FS_DST"
-          return 0
+          abort "! f2fs-fstab: source fstab has no /data entry; flashing aborted"
         fi
         chmod 0644 "$F2FS_DST"
 
@@ -1871,16 +1885,15 @@ jobs:
           $0 == "# f2fs-fstab-patch" { skip = 3 }
           skip > 0 { skip--; next }
           { print }
-        ' "$ramdisk/init.rc" > "$ramdisk/init.rc.f2fs" && mv "$ramdisk/init.rc.f2fs" "$ramdisk/init.rc"
+        ' "$RAMDISK/init.rc" > "$RAMDISK/init.rc.f2fs" && mv "$RAMDISK/init.rc.f2fs" "$RAMDISK/init.rc"
 
         # mount_all must read the ramdisk copy (both early and late mount stages).
         sed -i -e 's@/vendor/etc/fstab\.qcom@/fstab.f2fs.qcom@g' \
-               -e 's@\(mount_all[[:space:]]\+\)fstab\.qcom@\1/fstab.f2fs.qcom@g' "$ramdisk/init.rc"
-        if grep -q '/fstab.f2fs.qcom' "$ramdisk/init.rc"; then
-          ui_print "- f2fs-fstab: mount_all will use /fstab.f2fs.qcom"
-        else
-          ui_print "! f2fs-fstab: no mount_all entry found in init.rc"
+               -e 's@\(mount_all[[:space:]]\+\)fstab\.qcom@\1/fstab.f2fs.qcom@g' "$RAMDISK/init.rc"
+        if ! grep -q '/fstab.f2fs.qcom' "$RAMDISK/init.rc"; then
+          abort "! f2fs-fstab: no mount_all entry found in init.rc; flashing aborted"
         fi
+        ui_print "- f2fs-fstab: mount_all will use /fstab.f2fs.qcom"
         F2FS_FLASH_EOF
           chmod 0755 AnyKernel3/patch/f2fs_flash.sh
           echo "f2fs-fstab: prepared flash-time fstab patch (ramdisk copy, no disk edit)"
@@ -1937,11 +1950,11 @@ jobs:
           AK_PERMS=""
           # f2fs fstab is applied while flashing, before write_boot repacks the ramdisk.
           if [ "$F2FS_LIVE_PATCH" = "1" ]; then
-            AK_F2FS=". \$patch/f2fs_flash.sh;"
+            AK_F2FS=". \$PATCH/f2fs_flash.sh;"
           fi
           # Fix perms and append the brain trigger into init.rc, idempotent by marker.
           if [ "$DISABLE_BRAIN" = "1" ]; then
-            AK_PERMS="set_perm 0 0 0755 \$ramdisk/disable_brain.sh; if ! grep -q 'brain-tweak' \$ramdisk/init.rc 2>/dev/null; then cat \$patch/brain_init.rc >> \$ramdisk/init.rc; fi;"
+            AK_PERMS="set_perm 0 0 0755 \$RAMDISK/disable_brain.sh; if ! grep -q 'brain-tweak' \$RAMDISK/init.rc 2>/dev/null; then cat \$PATCH/brain_init.rc >> \$RAMDISK/init.rc; fi;"
           fi
         else
           AK_DUMP="split_boot;"
