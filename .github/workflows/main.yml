@@ -1896,10 +1896,22 @@ jobs:
         fi
 
         F2FS_DST="$ramdisk/fstab.f2fs.qcom"
+        # Keep the original fs_mgr flags ($5) verbatim. They carry fileencryption=ice
+        # (FBE), wrappedkey, keydirectory and quota. Hardcoding encryptable=ice turns
+        # this into FDE; vold then fails init_user0 and Rescue Party drops to recovery.
+        # Only strip ext4-only mount options ($4) and switch the fs type ($3) to f2fs.
         awk '
           /^[[:space:]]*#/ { print; next }
           $2 == "/data" {
-            print $1 " /data f2fs noatime,nosuid,nodev,discard,fsync_mode=nobarrier latemount,wait,check,encryptable=ice,wrappedkey,keydirectory=/metadata/vold/metadata_encryption,quota,formattable,reservedsize=128M"
+            opts=$4;
+            gsub(/,?barrier=[^,]*/, "", opts);
+            gsub(/,?noauto_da_alloc/, "", opts);
+            gsub(/,?errors=[^,]*/, "", opts);
+            gsub(/,,+/, ",", opts);
+            gsub(/^,|,$/, "", opts);
+            if (opts=="") opts="noatime,nosuid,nodev,discard";
+            else opts=opts ",fsync_mode=nobarrier";
+            print $1 " /data f2fs " opts " " $5;
             next
           }
           { print }
