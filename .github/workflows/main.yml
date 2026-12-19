@@ -1884,6 +1884,24 @@ jobs:
           printf '%s\n' "# CONFIG_MODVERSIONS is not set" >> out/.config
           echo "wifi: forced CONFIG_MODVERSIONS off over arter97 defconfig (GCC11 link)"
         fi
+        # Image format: arter97's oneplus7-stock_defconfig builds an UNCOMPRESSED
+        # kernel with the dtb appended (BUILD_ARM64_APPENDED_DTB_IMAGE=y +
+        # BUILD_ARM64_UNCOMPRESSED_KERNEL=y), which produces Image-dtb with an
+        # "UNCOMPRESSED_IMG" header. The AnyKernel3 packaging below expects a
+        # standalone gzip-compressed Image.gz with dtb kept separate (FLASH_DTB
+        # switch). Without this override the build ends with
+        #   "ls: cannot access out/arch/arm64/boot/Image.gz: No such file".
+        # These are pure image-packaging switches (arch/arm64/Kconfig 1327-1400):
+        # they do NOT touch the symbol exports / ABI we just aligned above.
+        # Restore the blu-style format that the packaging chain was written for.
+        if [ "$WIFI_USE_ARTER97_CONFIG" = "1" ]; then
+          printf '%s\n' \
+            "# CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE is not set" \
+            "CONFIG_BUILD_ARM64_KERNEL_COMPRESSION_GZIP=y" \
+            "# CONFIG_BUILD_ARM64_UNCOMPRESSED_KERNEL is not set" \
+            "CONFIG_BUILD_ARM64_DT_OVERLAY=y" >> out/.config
+          echo "image: restored gzip Image.gz format (dtb separate) over arter97 defconfig"
+        fi
         # blu_spark_defconfig enables SMACK besides SELinux. In this tree sk_security is
         # not a void pointer for whichever LSM claims it first: struct sock carries SELinux's
         # own structure (include/net/sock.h: "struct sk_security_struct sk_security[1]"), so
