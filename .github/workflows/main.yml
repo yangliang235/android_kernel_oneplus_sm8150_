@@ -2044,6 +2044,33 @@ jobs:
         print("[gov] default governor -> %s" % sym)
         PY
         make $KERNEL_CMDLINE olddefconfig CC="ccache aarch64-linux-gnu-gcc"
+        # olddefconfig recomputes symbols from their Kconfig dependencies. Module
+        # signature enforcement is driven by CONFIG_MODULE_SIG; once it is off,
+        # MODULE_SIG_FORCE / MODULE_SIG_ALL become invisible and Kconfig may drop
+        # their lines from .config altogether (the "override: reassigning" warnings
+        # above are exactly this). Normalise them here, AFTER the last olddefconfig:
+        # the build steps that follow only run syncconfig, which regenerates headers
+        # from .config but keeps the user's explicit values, so this state is kept.
+        if [ "$FIX_WIFI_MODULE_SIG" = "1" ] && [ "$WIFI_USE_ARTER97_CONFIG" = "1" ]; then
+          python3 - <<'PY'
+          import re
+          p = "out/.config"
+          with open(p, "r", newline="") as f:
+              s = f.read()
+          names = ["CONFIG_MODULE_SIG", "CONFIG_MODULE_SIG_FORCE", "CONFIG_MODULE_SIG_ALL"]
+          for n in names:
+              s = re.sub(r"(?m)^" + re.escape(n) + r"=[ym]\r?\n", "", s)
+          lines = s.splitlines()
+          for n in names:
+              marker = "# " + n + " is not set"
+              if marker not in lines:
+                  lines.append(marker)
+          with open(p, "w", newline="") as f:
+              f.write("\n".join(lines) + "\n")
+          for n in names:
+              print("[wifi-sig] " + n + " -> not set (post-olddefconfig)")
+          PY
+        fi
         REQ="
         CONFIG_ZRAM CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
         CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL
@@ -2087,8 +2114,16 @@ jobs:
           echo "wifi: vermagic = '4.14.117-perf+ ... modversions', CONFIG_MODVERSIONS OFF (no CRC relocations)"
         fi
         if [ "$FIX_WIFI_MODULE_SIG" = "1" ] && [ "$WIFI_USE_ARTER97_CONFIG" = "1" ]; then
-          grep -q '^# CONFIG_MODULE_SIG_FORCE is not set$' out/.config || { echo "CONFIG_MODULE_SIG_FORCE still on - vendor ko will be rejected (Required key not available)"; exit 1; }
-          grep -q '^# CONFIG_MODULE_SIG is not set$' out/.config || { echo "CONFIG_MODULE_SIG still on - vendor ko signature will be checked"; exit 1; }
+          # The real failure condition is a symbol still set to =y. Do NOT grep for
+          # the literal "# CONFIG_X is not set" line: when MODULE_SIG is off its
+          # dependents (FORCE / ALL) are invisible to Kconfig, which may omit that
+          # line from .config entirely - an exact match would then give a false
+          # failure even though module signature verification is already off.
+          BAD=$(grep -E '^CONFIG_MODULE_SIG(FORCE|_ALL)?=y$' out/.config || true)
+          if [ -n "$BAD" ]; then
+            echo "module signature symbols still on: $BAD - vendor ko will be rejected (Required key not available)"
+            exit 1
+          fi
           echo "wifi: module signature verification OFF (vendor wlan.ko will load)"
         fi
         if [ "$FIX_WIFI_REFCOUNT_FULL" = "1" ]; then
