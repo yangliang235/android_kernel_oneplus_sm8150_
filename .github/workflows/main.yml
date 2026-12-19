@@ -5,12 +5,14 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #
 # Source   : yangliang235/android_kernel_oneplus_sm8150_ (fork of arter97's
 #            android_kernel_oneplus_sm8150), master (4.14.233, r71)
-# Defconfig: oneplus7-stock_defconfig (arter97's real build config; switch
-#            WIFI_USE_ARTER97_CONFIG=0 to fall back to blu_spark_defconfig).
-#            Proven from R71's IKCFG_ST embedded config: it equals
-#            oneplus7-stock_defconfig exactly; blu differs in 173 places, incl.
-#            ABI-relevant MODVERSIONS / HZ / LOCALVERSION, which broke vendor ko
-#            symbol resolution. Feature OPTS below are appended either way.
+# Defconfig: blu_spark_defconfig. The arter97 route (WIFI_USE_ARTER97_CONFIG=1,
+#            oneplus7-stock_defconfig) was tried first but its MODVERSIONS=y /
+#            MODULE_SIG_FORCE=y kept the vendor wlan.ko from loading; blu ships
+#            both OFF. Verified on device: the author's stock R71 kernel boots
+#            and shows WiFi on, and R71's symbols are the same set this tree
+#            exports, so symbols were never the blocker. Feature OPTS below are
+#            appended either way. vermagic is pinned to the vendor ko's
+#            4.14.117-perf+ ... modversions string regardless of defconfig.
 # Toolchain: GCC 11, the compiler the kernel's author builds this tree with (his is
 #            11.1.0; this uses the 11.4.0 cross compilers of Ubuntu 22.04) with GNU ld.
 #            Not clang: with clang-14 the tree's own stack-protector test in
@@ -232,18 +234,18 @@ jobs:
       # "Unknown symbol refcount_inc (err 0)" even after the vermagic fix. Force it on.
       # "1" (default): export the full refcount API; "0": leave defconfig as-is.
       FIX_WIFI_REFCOUNT_FULL: "1"
-      # WiFi part 3: build with arter97's OWN defconfig instead of blu_spark_defconfig.
-      # Proven from the R71 boot image: its IKCFG_ST-embedded build config is
-      # byte-for-byte identical to oneplus7-stock_defconfig (0 diffs), while the
-      # user-supplied blu_spark_defconfig differs in 173 places - notably
-      # LOCALVERSION="-perf" vs empty, MODVERSIONS=y vs off and HZ=100 vs 300.
-      # The vendor wlan.ko / rmnet_perf.ko were built against arter97's config, so
-      # the symbol ABI exported by a blu-based kernel does not match what those
-      # modules import (Unknown symbol refcount_inc / jiffies_to_msecs / ... err 0).
-      # "1" (default): configure from oneplus7-stock_defconfig (arter97's real config).
-      # "0": keep blu_spark_defconfig. All the feature OPTS below are appended either
-      #     way, so f2fs / zram / execprog / governor customizations are preserved.
-      WIFI_USE_ARTER97_CONFIG: "1"
+      # WiFi part 3: choose the defconfig. The arter97 route (=1,
+      # oneplus7-stock_defconfig) was tried first; it carries MODVERSIONS=y and
+      # MODULE_SIG_FORCE=y, which reject the vendor wlan.ko, and drove two CI
+      # build failures. Device verification showed the author's stock R71 kernel
+      # (built from that same defconfig) boots with WiFi on while exporting the
+      # very same symbol set this tree does - so symbols were never the blocker.
+      # blu_spark_defconfig ships MODVERSIONS / MODULE_SIG OFF, removing both
+      # blockers at the source. vermagic is pinned to the vendor ko's string in
+      # either case. Feature OPTS below are appended to both configs.
+      # "0" (default): blu_spark_defconfig.
+      # "1": oneplus7-stock_defconfig (arter97's real config, kept as an A/B toggle).
+      WIFI_USE_ARTER97_CONFIG: "0"
       # arter97's stock defconfig also enables CONFIG_MODULE_SIG_FORCE=y. The vendor
       # wlan.ko is signed with OOS's key, which a freshly-built kernel does not trust,
       # so modprobe fails "Required key not available" / "PKCS#7 not signed with a
@@ -2069,7 +2071,7 @@ jobs:
               f.write("\n".join(lines) + "\n")
           for n in names:
               print("[wifi-sig] " + n + " -> not set (post-olddefconfig)")
-          PY
+        PY
         fi
         REQ="
         CONFIG_ZRAM CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
