@@ -1886,8 +1886,8 @@ jobs:
             fi
           done
         fi
-        if [ -z "$F2FS_SRC" ] && [ -f "$PATCH/fstab.qcom.template" ]; then
-          F2FS_SRC="$PATCH/fstab.qcom.template"
+        if [ -z "$F2FS_SRC" ] && [ -f "$patch/fstab.qcom.template" ]; then
+          F2FS_SRC="$patch/fstab.qcom.template"
           ui_print "- f2fs-fstab: vendor fstab unavailable, using bundled OOS10 template"
         fi
         if [ -z "$F2FS_SRC" ]; then
@@ -1895,7 +1895,7 @@ jobs:
           return 0
         fi
 
-        F2FS_DST="$RAMDISK/fstab.f2fs.qcom"
+        F2FS_DST="$ramdisk/fstab.f2fs.qcom"
         awk '
           /^[[:space:]]*#/ { print; next }
           $2 == "/data" {
@@ -1917,12 +1917,12 @@ jobs:
           $0 == "# f2fs-fstab-patch" { skip = 3 }
           skip > 0 { skip--; next }
           { print }
-        ' "$RAMDISK/init.rc" > "$RAMDISK/init.rc.f2fs" && mv "$RAMDISK/init.rc.f2fs" "$RAMDISK/init.rc"
+        ' "$ramdisk/init.rc" > "$ramdisk/init.rc.f2fs" && mv "$ramdisk/init.rc.f2fs" "$ramdisk/init.rc"
 
         # mount_all must read the ramdisk copy (both early and late mount stages).
         sed -i -e 's@/vendor/etc/fstab\.qcom@/fstab.f2fs.qcom@g' \
-               -e 's@\(mount_all[[:space:]]\+\)fstab\.qcom@\1/fstab.f2fs.qcom@g' "$RAMDISK/init.rc"
-        if ! grep -q '/fstab.f2fs.qcom' "$RAMDISK/init.rc"; then
+               -e 's@\(mount_all[[:space:]]\+\)fstab\.qcom@\1/fstab.f2fs.qcom@g' "$ramdisk/init.rc"
+        if ! grep -q '/fstab.f2fs.qcom' "$ramdisk/init.rc"; then
           ui_print "! f2fs-fstab: no mount_all entry found in init.rc"
           return 0
         fi
@@ -1983,11 +1983,11 @@ jobs:
           AK_PERMS=""
           # f2fs fstab is applied while flashing, before write_boot repacks the ramdisk.
           if [ "$F2FS_LIVE_PATCH" = "1" ]; then
-            AK_F2FS=". \$PATCH/f2fs_flash.sh;"
+            AK_F2FS=". \$patch/f2fs_flash.sh;"
           fi
           # Fix perms and append the brain trigger into init.rc, idempotent by marker.
           if [ "$DISABLE_BRAIN" = "1" ]; then
-            AK_PERMS="set_perm 0 0 0755 \$RAMDISK/disable_brain.sh; if ! grep -q 'brain-tweak' \$RAMDISK/init.rc 2>/dev/null; then cat \$PATCH/brain_init.rc >> \$RAMDISK/init.rc; fi;"
+            AK_PERMS="set_perm 0 0 0755 \$ramdisk/disable_brain.sh; if ! grep -q 'brain-tweak' \$ramdisk/init.rc 2>/dev/null; then cat \$patch/brain_init.rc >> \$ramdisk/init.rc; fi;"
           fi
         else
           AK_DUMP="split_boot;"
