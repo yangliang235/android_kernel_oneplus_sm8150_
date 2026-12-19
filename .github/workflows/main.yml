@@ -44,6 +44,8 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #  4. Re:Kernel     with network reporting, plus the fixes it needs on 4.14
 #                   (TF_UPDATE_TXN, SIGNAL rename, jobctl.h include, cfg rename,
 #                   init_net-only netfilter hooks, late_initcall, softirq guards).
+#                   Toggle: REKERNEL, default 0 = not integrated at all (clean A/B
+#                   package for boot hangs); 1 = integrate as described above.
 #  5. conservative  already CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y in blu_spark_defconfig;
 #                   it is verified after configuration.
 #  6. stock tree    blu_spark_defconfig enables two things that cannot be built in this
@@ -129,6 +131,11 @@ jobs:
       #   newer-backport compression code from data.c/compress.c into a 4.14 f2fs.h/super.c;
       #   it is NOT needed to mount /data and is the only f2fs difference from arter97's kernel.
       F2FS_COMPRESSION: "0"
+      # "0" (default): do not integrate Re-Kernel at all. Its binder/signal hooks,
+      #   netlink thread and netfilter hooks are the only runtime-active addition to
+      #   the stock tree, so this yields a clean A/B package for boot hangs / prime-core load.
+      # "1": integrate Re-Kernel (network reporting) as before.
+      REKERNEL: "0"
       # Re-Kernel is taken at this upstream commit, the one the fixes further down were
       # written against. "main" follows upstream instead.
       REKERNEL_COMMIT: "ac08296174d7fb2801c0eee1084f067a34f8a0fe"
@@ -821,6 +828,7 @@ jobs:
         PY
     # ===== 4. Re-Kernel =====
     - name: Integrate Re-Kernel (network on)
+      if: env.REKERNEL == '1'
       run: |
         set -eu
         git init -q rekernel_tmp
@@ -930,6 +938,7 @@ jobs:
         print("[rekernel] OK: driver, Kconfig, Makefile, binder/signal hooks and jobctl bit are in place")
         PY
     - name: Fix Re-Kernel build on kernel 4.14
+      if: env.REKERNEL == '1'
       run: |
         python3 - <<'PY'
         #!/usr/bin/env python3
@@ -1304,15 +1313,17 @@ jobs:
         CONFIG_USER_NS=y
         CONFIG_PID_NS=y
         CONFIG_NET_NS=y
-        CONFIG_REKERNEL=y
-        CONFIG_REKERNEL_NETWORK=y
-        CONFIG_NETFILTER=y
-        CONFIG_NETFILTER_ADVANCED=y
         CONFIG_INCREASE_MAXIMUM_SWAPPINESS=y
         CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
         "
         if [ "$ZSTD_DEV" = "1" ]; then
           OPTS="$OPTS CONFIG_CRYPTO_ZSTD=y"
+        fi
+        # Re-Kernel is only configured when it was actually integrated. Its Kconfig
+        # symbols do not exist when the driver was not copied in, so leaving these
+        # in would be dropped by olddefconfig and fail the REQ check below.
+        if [ "$REKERNEL" = "1" ]; then
+          OPTS="$OPTS CONFIG_REKERNEL=y CONFIG_REKERNEL_NETWORK=y CONFIG_NETFILTER=y CONFIG_NETFILTER_ADVANCED=y"
         fi
         # Filesystem-level f2fs compression is off by default, matching arter97's own
         # kernel (blu_spark_defconfig has F2FS_FS but not F2FS_FS_COMPRESSION). A live-
@@ -1335,7 +1346,6 @@ jobs:
         make $KERNEL_CMDLINE olddefconfig CC="ccache aarch64-linux-gnu-gcc"
         REQ="
         CONFIG_ZRAM CONFIG_ZRAM_DEDUP CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
-        CONFIG_REKERNEL CONFIG_REKERNEL_NETWORK CONFIG_NETFILTER
         CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL
         CONFIG_OVERLAY_FS CONFIG_NAMESPACES CONFIG_USER_NS
         CONFIG_INCREASE_MAXIMUM_SWAPPINESS CONFIG_CPU_FREQ_GOV_CONSERVATIVE
@@ -1346,6 +1356,9 @@ jobs:
         fi
         if [ "$F2FS_COMPRESSION" = "1" ]; then
           REQ="$REQ CONFIG_F2FS_FS_COMPRESSION CONFIG_F2FS_FS_ZSTD"
+        fi
+        if [ "$REKERNEL" = "1" ]; then
+          REQ="$REQ CONFIG_REKERNEL CONFIG_REKERNEL_NETWORK CONFIG_NETFILTER"
         fi
         MISSING=""
         for sym in $REQ; do
@@ -1373,7 +1386,10 @@ jobs:
         # Only the objects touched by the steps above: a problem in them shows up
         # here, in a few hundred lines of log, instead of in the middle of the
         # full build. The log is kept for the "Report build errors" step.
-        TARGETS="drivers/block/zram/ drivers/android/ drivers/rekernel/ kernel/signal.o kernel/sysctl.o mm/vmscan.o fs/f2fs/"
+        TARGETS="drivers/block/zram/ drivers/android/ kernel/signal.o kernel/sysctl.o mm/vmscan.o fs/f2fs/"
+        if [ "$REKERNEL" = "1" ]; then
+          TARGETS="drivers/rekernel/ $TARGETS"
+        fi
         if [ "$ZSTD_DEV" = "1" ]; then
           TARGETS="lib/zstd/ crypto/zstd.o $TARGETS"
         fi
@@ -1540,12 +1556,19 @@ jobs:
 
         # 3) props: metadata generated from this build (AK3 does not read it; it is informational)
         REL="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)"
+        if [ "$REKERNEL" = "1" ]; then
+          RK_FEATURE="ReKernel-Net,"
+          RK_LABEL="ReKernel-Net + "
+        else
+          RK_FEATURE=""
+          RK_LABEL=""
+        fi
         {
           printf 'kernel.release=%s\n' "$REL"
           printf 'kernel.version=APatch Ready Kernel OOS10\n'
           printf 'kernel.arch=arm64\n'
           printf 'build.date=%s\n' "$(date -u +%Y-%m-%d)"
-          printf 'features=ReKernel-Net,ZRAM-DEDUP,ZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n'
+          printf 'features=%sZRAM-DEDUP,ZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
         } > AnyKernel3/props
@@ -1558,7 +1581,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          'kernel.string=APatch Ready Kernel OOS10 (ReKernel-Net + ZRAM-DEDUP + ZRAM-ACTIME + zstd-dev + F2FS)' \
+          "kernel.string=APatch Ready Kernel OOS10 (${RK_LABEL}ZRAM-DEDUP + ZRAM-ACTIME + zstd-dev + F2FS)" \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -1590,13 +1613,19 @@ jobs:
           'flash_boot;' \
           '## end boot install' \
           > AnyKernel3/anykernel.sh
-        # Suffix the name so the dt / no-dt A/B builds are easy to tell apart.
+        # Suffix the name so the dt / no-dt and rekernel / no-rekernel A/B builds
+        # are easy to tell apart.
         if [ "$FLASH_DTB" = "1" ]; then
           DTB_TAG="withdtb"
         else
           DTB_TAG="stockdt"
         fi
-        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}$(date +%Y%m%d).zip"
+        if [ "$REKERNEL" = "1" ]; then
+          RK_TAG="rekernel"
+        else
+          RK_TAG="norekernel"
+        fi
+        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}-${RK_TAG}$(date +%Y%m%d).zip"
         ( cd AnyKernel3 && zip -r9 "../$ZIP" * -x README.md )
         ls -la "$ZIP"
     - name: Report build errors
