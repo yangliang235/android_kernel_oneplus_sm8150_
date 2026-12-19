@@ -25,14 +25,22 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   contrib/linux-kernel import. crypto/zstd.c (the algorithm zram
 #                   uses) and the btrfs / squashfs / f2fs users are moved to the kernel
 #                   zstd API, and CONFIG_CRYPTO_ZSTD=y. Toggle: ZSTD_DEV.
-#  2. ZRAM ACTIME   CONFIG_ZRAM_TRACK_ENTRY_ACTIME (upstream 6.8 a7a0350583ba), adapted
-#                   to this tree. arter97's idle/writeback code reads ac_time
+#  2. ZRAM          CONFIG_ZRAM_DEDUP=y (arter97's crc32c dedup; CRYPTO_CRC32C and
+#                   LIBCRC32C are already on in blu_spark_defconfig, hardware
+#                   accelerated). use_dedup defaults to true when built in. Writeback
+#                   (backing_dev) and the "one-day idle" throttle (wb_start_mins) are
+#                   left as module params, controlled by the user's own module.
+#                   CONFIG_ZRAM_TRACK_ENTRY_ACTIME (upstream 6.8 a7a0350583ba), adapted
+#                   to this tree: arter97's idle/writeback reads ac_time
 #                   unconditionally, while the field only exists with
 #                   ZRAM_MEMORY_TRACKING - which blu_spark_defconfig does not set, so
-#                   zram_drv.c would not build without this.
+#                   zram_drv.c would not build without this. mm_stat's orig/compr are
+#                   also changed from MiB integers back to bytes so third-party apps
+#                   can show the compression ratio.
 #  3. swappiness    the tree already has CONFIG_INCREASE_MAXIMUM_SWAPPINESS (max 200);
-#                   it is switched on, the default becomes 200, and a standard-named
-#                   "swappiness" sysctl is added next to arter97's "rswappiness".
+#                   it is switched on, the default becomes 200, and arter97's
+#                   "rswappiness" sysctl is renamed to the standard "swappiness"
+#                   (the only vm.swappiness node; no second entry is added).
 #  4. Re:Kernel     with network reporting, plus the fixes it needs on 4.14
 #                   (TF_UPDATE_TXN, SIGNAL rename, jobctl.h include, cfg rename,
 #                   init_net-only netfilter hooks, late_initcall, softirq guards).
@@ -61,19 +69,22 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   the listing it was handed is kept as out/kallsyms-input.txt, and the
 #                   build step prints what was left out and the sections it is in.
 #  8. f2fs          blu_spark_defconfig already enables F2FS_FS / FS_XATTR / POSIX_ACL /
-#                   FS_SECURITY / FS_ENCRYPTION, but not F2FS_FS_COMPRESSION. Step 1
-#                   already converts fs/f2fs/compress.c to the kernel zstd API; the
-#                   changes below turn the compression path on (LZO / LZ4 / ZSTD), verify
-#                   it, and compile fs/f2fs/ in the early step under the tree's strict
-#                   flags. data.c calls two helpers (f2fs_readpage_limit,
-#                   f2fs_verity_in_progress) that this tree's f2fs.h never got with
-#                   the backport; a step adds them back with the verity-off behaviour
-#                   (no fsverity in this 4.14 tree) and drops an extra 4th argument
-#                   from compress.c's f2fs_decompress_end_io() call, which the tree's
-#                   3-argument definition rejects. The flashable zip is laid out like
-#                   a standard AnyKernel3
-#                   kernel package: Image.gz + a QCDT-format dtb + a generated props
-#                   file, alongside tools/, META-INF/, LICENSE and anykernel.sh.
+#                   FS_SECURITY / FS_ENCRYPTION, which is all a plain f2fs /data needs
+#                   (arter97's own kernel ships exactly this). F2FS_FS_COMPRESSION is
+#                   therefore OFF by default (F2FS_COMPRESSION=0): this tree's f2fs is a
+#                   mix of a newer backport in data.c/compress.c with a 4.14 f2fs.h and
+#                   super.c, and forcing its compression path in made f2fs not boot even
+#                   though it compiled. With F2FS_COMPRESSION=1 the compression path is
+#                   turned on again: step 1 converts fs/f2fs/compress.c to the kernel
+#                   zstd API, a step adds the two helpers data.c calls but this tree's
+#                   f2fs.h never got (f2fs_readpage_limit, f2fs_verity_in_progress, with
+#                   verity off - no fsverity here) and drops an extra 4th argument from
+#                   compress.c's f2fs_decompress_end_io() call. Either way fs/f2fs/ is
+#                   compiled in the early step under the tree's strict flags.
+#                   The flashable zip is laid out like a standard AnyKernel3
+#                   kernel package: Image.gz + props + (optionally) a dtb, alongside
+#                   tools/, META-INF/, LICENSE and anykernel.sh. FLASH_DTB=0 (default)
+#                   keeps the ROM's own boot dt; FLASH_DTB=1 passes sm8150-v2.dtb to AK3.
 #
 # NoMount is not integrated.
 # ============================================================================
@@ -105,6 +116,19 @@ jobs:
       ZSTD_DEV: "1"
       # Compile-time default of vm.swappiness, 0..200.
       SWAPPINESS_DEFAULT: "200"
+      # "0" (default): do NOT replace the boot dt segment. AnyKernel3's flash_boot
+      #   repacks the ROM's existing dt, so the kernel is tested against the exact
+      #   dt/overlay set the ROM ships. Use this for an A/B against a dt problem.
+      # "1": build sm8150-v2.dtb from this tree and pass it as the root-level `dtb`.
+      FLASH_DTB: "0"
+      # "0" (default): f2fs is left exactly as blu_spark_defconfig ships it - plain
+      #   F2FS_FS / XATTR / POSIX_ACL / SECURITY / FS_ENCRYPTION, no filesystem compression.
+      #   This is the configuration arter97's own kernel uses, and a live-formatted /data
+      #   is a plain f2fs filesystem: that combination boots.
+      # "1": also enable F2FS filesystem-level compression (LZO / LZ4 / ZSTD). This pulls
+      #   newer-backport compression code from data.c/compress.c into a 4.14 f2fs.h/super.c;
+      #   it is NOT needed to mount /data and is the only f2fs difference from arter97's kernel.
+      F2FS_COMPRESSION: "0"
       # Re-Kernel is taken at this upstream commit, the one the fixes further down were
       # written against. "main" follows upstream instead.
       REKERNEL_COMMIT: "ac08296174d7fb2801c0eee1084f067a34f8a0fe"
@@ -660,6 +684,58 @@ jobs:
         print("[zram-actime] OK: ac_time is available whenever " + SYM + "=y, "
               "independently of CONFIG_ZRAM_MEMORY_TRACKING")
         PY
+    - name: Fix zram mm_stat compression ratio for third-party apps
+      run: |
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # arter97's mm_stat_show divides its first two fields (orig_size and
+        # compr_data_size) by 1048576, i.e. it reports MiB integers. Standard
+        # kernel-manager apps (Kernel Adiutor, EXKM, ...) read those two fields
+        # as bytes and compute the compression ratio orig/compr; with MiB
+        # integers a swap of less than 1 MiB rounds both to 0 and the ratio shows
+        # as 0 / cannot be read. Restore the upstream units (bytes) for the first
+        # two fields only. The remaining arter97 fields (mem_used, limit, max,
+        # same_pages, pages_compacted, dedup sizes) are left untouched so his own
+        # statistics keep their meaning.
+        import sys
+        def die(msg):
+            sys.exit("[zram-mmstat] FAIL: " + msg)
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+        p = "drivers/block/zram/zram_drv.c"
+        s = rd(p)
+        if "static ssize_t mm_stat_show(" not in s:
+            die("mm_stat_show() not found")
+        ORIG_OLD = "\t\t\t(orig_size << PAGE_SHIFT) / 1048576,\n"
+        ORIG_NEW = "\t\t\torig_size << PAGE_SHIFT,\n"
+        COMP_OLD = "\t\t\t((u64)atomic64_read(&zram->stats.compr_data_size)) / 1048576,\n"
+        COMP_NEW = "\t\t\t(u64)atomic64_read(&zram->stats.compr_data_size),\n"
+        # Only touch the copy inside mm_stat_show(): slice the function body.
+        start = s.index("static ssize_t mm_stat_show(")
+        end = s.index("\nstatic ssize_t ", start + 30)
+        body = s[start:end]
+        if ORIG_NEW in body and COMP_NEW in body and ORIG_OLD not in body and COMP_OLD not in body:
+            print("[zram-mmstat] already in bytes for orig/compr")
+        else:
+            if body.count(ORIG_OLD) != 1 or body.count(COMP_OLD) != 1:
+                die("expected exactly one MiB-scaled orig and compr line in mm_stat_show "
+                    "(found %d, %d)" % (body.count(ORIG_OLD), body.count(COMP_OLD)))
+            body = body.replace(ORIG_OLD, ORIG_NEW, 1).replace(COMP_OLD, COMP_NEW, 1)
+            wr(p, s[:start] + body + s[end:])
+            print("[zram-mmstat] mm_stat_show: orig/compr reported in bytes, arter97 fields kept")
+        s2 = rd(p)
+        st = s2.index("static ssize_t mm_stat_show(")
+        en = s2.index("\nstatic ssize_t ", st + 30)
+        b2 = s2[st:en]
+        if ORIG_OLD in b2 or COMP_OLD in b2:
+            die("MiB scaling is still present in mm_stat_show")
+        print("[zram-mmstat] OK: /sys/block/zramX/mm_stat first two fields are bytes; "
+              "compression ratio is readable by third-party apps")
+        PY
     # ===== 3. swappiness =====
     - name: Allow vm.swappiness up to 200
       run: |
@@ -671,8 +747,9 @@ jobs:
         # but arter97 renamed the sysctl entry to "rswappiness", so /proc/sys/vm/swappiness does
         # not exist. This script:
         #   1) sets the compile-time default of vm_swappiness;
-        #   2) adds a second, standard-named "swappiness" entry bound to the same variable,
-        #      with the same 0..200 bound. "rswappiness" is kept as is.
+        #   2) renames that one entry to the standard "swappiness", bound to the same variable
+        #      with the same 0..200 bound. No second entry is added: /proc/sys/vm/rswappiness
+        #      is gone and /proc/sys/vm/swappiness is the only node.
         # The upper bound itself is enabled via CONFIG_INCREASE_MAXIMUM_SWAPPINESS=y in .config.
         import os
         import re
@@ -721,20 +798,26 @@ jobs:
             die("kernel/sysctl.c: cannot locate the sysctl entry bound to vm_swappiness")
         block = m.group(0)
         name = re.search(r'\.procname\s*=\s*"([^"]+)"', block).group(1)
-        if ".procname\t= \"swappiness\"," in s:
-            print("[swappiness] kernel/sysctl.c: a standard \"swappiness\" entry already exists")
-        elif name == "swappiness":
+        if name == "swappiness":
             print("[swappiness] kernel/sysctl.c: entry already named \"swappiness\"")
         else:
-            new_block = block.replace('"%s"' % name, '"swappiness"', 1)
-            wr(p, s[:m.end()] + new_block + s[m.end():])
-            print("[swappiness] kernel/sysctl.c: added standard \"swappiness\" entry next to \"%s\"" % name)
+            # Rename arter97's single entry in place; do not add a second node.
+            new_block, cnt = re.subn(
+                r'(\.procname\s*=\s*)"%s"' % re.escape(name),
+                r'\1"swappiness"', block, count=1)
+            if cnt != 1:
+                die("kernel/sysctl.c: could not rename the \"%s\" entry" % name)
+            wr(p, s[:m.start()] + new_block + s[m.end():])
+            print("[swappiness] kernel/sysctl.c: renamed \"%s\" -> \"swappiness\" in place" % name)
         s = rd(p)
         n = len(re.findall(r'\.procname\s*=\s*"swappiness"', s))
         if n != 1:
             die("kernel/sysctl.c: expected exactly one \"swappiness\" entry, found %d" % n)
-        print("[swappiness] OK: /proc/sys/vm/swappiness and /proc/sys/vm/%s share vm_swappiness, "
-              "default %d, max 200 when CONFIG_INCREASE_MAXIMUM_SWAPPINESS=y" % (name, DEFAULT))
+        if name != "swappiness" and re.search(
+                r'\.procname\s*=\s*"%s"' % re.escape(name), s):
+            die("kernel/sysctl.c: the old \"%s\" entry is still present" % name)
+        print("[swappiness] OK: /proc/sys/vm/swappiness is the only node bound to vm_swappiness, "
+              "default %d, max 200 when CONFIG_INCREASE_MAXIMUM_SWAPPINESS=y" % DEFAULT)
         PY
     # ===== 4. Re-Kernel =====
     - name: Integrate Re-Kernel (network on)
@@ -1027,6 +1110,7 @@ jobs:
         PY
     # ===== f2fs helpers this tree lost =====
     - name: Fix F2FS backport leftovers on this 4.14 tree
+      if: env.F2FS_COMPRESSION == '1'
       run: |
         python3 - <<'PY'
         #!/usr/bin/env python3
@@ -1204,6 +1288,7 @@ jobs:
         CONFIG_KALLSYMS=y
         CONFIG_KALLSYMS_ALL=y
         CONFIG_ZRAM=y
+        CONFIG_ZRAM_DEDUP=y
         CONFIG_ZRAM_WRITEBACK=y
         CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y
         CONFIG_BLK_DEV_LOOP_MIN_COUNT=128
@@ -1213,10 +1298,6 @@ jobs:
         CONFIG_F2FS_FS_XATTR=y
         CONFIG_F2FS_FS_POSIX_ACL=y
         CONFIG_F2FS_FS_SECURITY=y
-        CONFIG_F2FS_FS_COMPRESSION=y
-        CONFIG_F2FS_FS_ZSTD=y
-        CONFIG_F2FS_FS_LZ4=y
-        CONFIG_F2FS_FS_LZO=y
         CONFIG_NAMESPACES=y
         CONFIG_UTS_NS=y
         CONFIG_IPC_NS=y
@@ -1233,6 +1314,15 @@ jobs:
         if [ "$ZSTD_DEV" = "1" ]; then
           OPTS="$OPTS CONFIG_CRYPTO_ZSTD=y"
         fi
+        # Filesystem-level f2fs compression is off by default, matching arter97's own
+        # kernel (blu_spark_defconfig has F2FS_FS but not F2FS_FS_COMPRESSION). A live-
+        # formatted /data is a plain f2fs filesystem and needs only the stock driver.
+        # Turning compression on makes this 4.14 f2fs compile newer-backport code that
+        # is not required for mounting /data and is the only f2fs difference that can
+        # explain "arter97's kernel boots f2fs, this one does not".
+        if [ "$F2FS_COMPRESSION" = "1" ]; then
+          OPTS="$OPTS CONFIG_F2FS_FS_COMPRESSION=y CONFIG_F2FS_FS_ZSTD=y CONFIG_F2FS_FS_LZ4=y CONFIG_F2FS_FS_LZO=y"
+        fi
         # unquoted on purpose: word splitting turns $OPTS into one argument per line
         printf '%s\n' $OPTS >> out/.config
         # blu_spark_defconfig enables SMACK besides SELinux. In this tree sk_security is
@@ -1244,15 +1334,18 @@ jobs:
         printf '%s\n' "# CONFIG_SECURITY_SMACK is not set" >> out/.config
         make $KERNEL_CMDLINE olddefconfig CC="ccache aarch64-linux-gnu-gcc"
         REQ="
-        CONFIG_ZRAM CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+        CONFIG_ZRAM CONFIG_ZRAM_DEDUP CONFIG_ZRAM_WRITEBACK CONFIG_ZRAM_TRACK_ENTRY_ACTIME
         CONFIG_REKERNEL CONFIG_REKERNEL_NETWORK CONFIG_NETFILTER
         CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL
         CONFIG_OVERLAY_FS CONFIG_NAMESPACES CONFIG_USER_NS
         CONFIG_INCREASE_MAXIMUM_SWAPPINESS CONFIG_CPU_FREQ_GOV_CONSERVATIVE
-        CONFIG_F2FS_FS CONFIG_F2FS_FS_COMPRESSION CONFIG_F2FS_FS_ZSTD CONFIG_F2FS_FS_SECURITY
+        CONFIG_F2FS_FS CONFIG_F2FS_FS_SECURITY
         "
         if [ "$ZSTD_DEV" = "1" ]; then
           REQ="$REQ CONFIG_CRYPTO_ZSTD CONFIG_ZSTD_COMPRESS CONFIG_ZSTD_DECOMPRESS CONFIG_ZSTD_COMMON"
+        fi
+        if [ "$F2FS_COMPRESSION" = "1" ]; then
+          REQ="$REQ CONFIG_F2FS_FS_COMPRESSION CONFIG_F2FS_FS_ZSTD"
         fi
         MISSING=""
         for sym in $REQ; do
@@ -1268,7 +1361,7 @@ jobs:
         fi
         echo ""
         echo "== effective configuration"
-        grep -E "^CONFIG_(ZRAM|ZRAM_WRITEBACK|ZRAM_TRACK_ENTRY_ACTIME|ZRAM_MEMORY_TRACKING|REKERNEL|REKERNEL_NETWORK|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|ZSTD_COMMON|F2FS_FS|F2FS_FS_COMPRESSION|F2FS_FS_ZSTD|F2FS_FS_LZ4|F2FS_FS_LZO|F2FS_FS_SECURITY|INCREASE_MAXIMUM_SWAPPINESS|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_DEFAULT_GOV_[A-Z]+|USER_NS|KALLSYMS_ALL|SECURITY_SELINUX|DEFAULT_SECURITY|LOCALVERSION)=" out/.config || true
+        grep -E "^CONFIG_(ZRAM|ZRAM_DEDUP|ZRAM_WRITEBACK|ZRAM_TRACK_ENTRY_ACTIME|ZRAM_MEMORY_TRACKING|CRYPTO_CRC32C|LIBCRC32C|REKERNEL|REKERNEL_NETWORK|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|ZSTD_COMMON|F2FS_FS|F2FS_FS_COMPRESSION|F2FS_FS_ZSTD|F2FS_FS_LZ4|F2FS_FS_LZO|F2FS_FS_SECURITY|INCREASE_MAXIMUM_SWAPPINESS|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_DEFAULT_GOV_[A-Z]+|USER_NS|KALLSYMS_ALL|SECURITY_SELINUX|DEFAULT_SECURITY|LOCALVERSION)=" out/.config || true
         if [ "$ZSTD_DEV" = "1" ]; then
           echo "zstd: $(grep -E 'define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) ' include/linux/zstd_lib.h | awk '{print $3}' | tr '\n' '.') (upstream dev)"
         else
@@ -1418,24 +1511,32 @@ jobs:
                  END { if (!total) print "  none" }'
         rm -f out/kallsyms-input.txt
 
-        # ---- target layout: tools/ META-INF/ Image.gz dtb props LICENSE anykernel.sh ----
+        # ---- target layout: tools/ META-INF/ Image.gz [dtb] props LICENSE anykernel.sh ----
 
         # 1) gzip kernel image: GZIP=y in the defconfig makes plain `make` produce Image.gz
         #    (CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE is off), so the dtb stays a separate file.
         test -s out/arch/arm64/boot/Image.gz
         cp out/arch/arm64/boot/Image.gz AnyKernel3/
 
-        # 2) dtb: with CONFIG_BUILD_ARM64_DT_OVERLAY=y the four OP7 variants share the base
-        #    dtb sm8150-v2.dtb; per-board differences come from dtbo overlays. `make dtbs`
-        #    builds it. AnyKernel3's flash_boot passes a root-level `dtb` as the boot dt segment.
-        make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" dtbs
-        DTB="$(find out/arch/arm64/boot/dts -name 'sm8150-v2.dtb' -print -quit)"
-        if [ -z "$DTB" ]; then
-          echo "sm8150-v2.dtb was not built - check the dts output directory"
-          exit 1
+        # 2) dtb: A/B switch. With CONFIG_BUILD_ARM64_DT_OVERLAY=y the four OP7 variants
+        #    share the base dtb sm8150-v2.dtb; per-board differences come from dtbo overlays.
+        #    FLASH_DTB=0 (default): leave AnyKernel3 with no `dtb`, so flash_boot repacks the
+        #      ROM's existing dt segment untouched - the kernel runs against the ROM's own dt.
+        #    FLASH_DTB=1: build sm8150-v2.dtb and hand it to flash_boot as the dt segment.
+        #      Either way the base dtb is the v2 SoC revision (v1 = SM8150 stepping 1); both
+        #      are high-QCOM SoC versions, not an official-vs-custom-ROM distinction.
+        if [ "$FLASH_DTB" = "1" ]; then
+          make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" dtbs
+          DTB="$(find out/arch/arm64/boot/dts -name 'sm8150-v2.dtb' -print -quit)"
+          if [ -z "$DTB" ]; then
+            echo "sm8150-v2.dtb was not built - check the dts output directory"
+            exit 1
+          fi
+          echo "dtb: $DTB ($(wc -c < "$DTB") bytes)"
+          cp "$DTB" AnyKernel3/dtb
+        else
+          echo "dtb: FLASH_DTB=0 - not replacing the boot dt; AK3 keeps the ROM's dt segment"
         fi
-        echo "dtb: $DTB ($(wc -c < "$DTB") bytes)"
-        cp "$DTB" AnyKernel3/dtb
 
         # 3) props: metadata generated from this build (AK3 does not read it; it is informational)
         REL="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)"
@@ -1444,7 +1545,7 @@ jobs:
           printf 'kernel.version=APatch Ready Kernel OOS10\n'
           printf 'kernel.arch=arm64\n'
           printf 'build.date=%s\n' "$(date -u +%Y-%m-%d)"
-          printf 'features=ReKernel-Net,ZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n'
+          printf 'features=ReKernel-Net,ZRAM-DEDUP,ZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n'
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
         } > AnyKernel3/props
@@ -1457,7 +1558,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          'kernel.string=APatch Ready Kernel OOS10 (ReKernel-Net + ZRAM-ACTIME + zstd-dev + F2FS)' \
+          'kernel.string=APatch Ready Kernel OOS10 (ReKernel-Net + ZRAM-DEDUP + ZRAM-ACTIME + zstd-dev + F2FS)' \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -1489,7 +1590,13 @@ jobs:
           'flash_boot;' \
           '## end boot install' \
           > AnyKernel3/anykernel.sh
-        ZIP="OP7-OOS10-kernel-APatchReady$(date +%Y%m%d).zip"
+        # Suffix the name so the dt / no-dt A/B builds are easy to tell apart.
+        if [ "$FLASH_DTB" = "1" ]; then
+          DTB_TAG="withdtb"
+        else
+          DTB_TAG="stockdt"
+        fi
+        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}$(date +%Y%m%d).zip"
         ( cd AnyKernel3 && zip -r9 "../$ZIP" * -x README.md )
         ls -la "$ZIP"
     - name: Report build errors
