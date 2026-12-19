@@ -104,7 +104,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_NOHASHDIR: "true"
@@ -133,15 +133,14 @@ jobs:
       #   newer-backport compression code from data.c/compress.c into a 4.14 f2fs.h/super.c;
       #   it is NOT needed to mount /data and is the only f2fs difference from arter97's kernel.
       F2FS_COMPRESSION: "0"
-      # "0" (default): do not integrate Re-Kernel at all. Its binder/signal hooks,
-      #   netlink thread and netfilter hooks are the only runtime-active addition to
-      #   the stock tree, so this yields a clean A/B package for boot hangs / prime-core load.
-      # "1": integrate Re-Kernel (network reporting) as before.
-      REKERNEL: "0"
-      # "0" (default): do not enable zram crc32c dedup. It touches zram init and can
-      #   panic on this 4.14 tree -> boot stuck at recovery. Kept off for the clean A/B.
-      # "1": enable CONFIG_ZRAM_DEDUP=y as before.
-      ZRAM_DEDUP: "0"
+      # Confirmed by device testing: the boot hang ("卡 rev") is caused by F2FS,
+      # NOT by Re-Kernel or zram dedup. Both are therefore enabled by default again.
+      # "0": do not integrate Re-Kernel (kept only as an A/B toggle).
+      # "1" (default): integrate Re-Kernel (network reporting) as before.
+      REKERNEL: "1"
+      # "0": do not enable zram crc32c dedup (kept only as an A/B toggle).
+      # "1" (default): enable CONFIG_ZRAM_DEDUP=y as before.
+      ZRAM_DEDUP: "1"
       # Re-Kernel is taken at this upstream commit, the one the fixes further down were
       # written against. "main" follows upstream instead.
       REKERNEL_COMMIT: "ac08296174d7fb2801c0eee1084f067a34f8a0fe"
@@ -748,6 +747,76 @@ jobs:
             die("MiB scaling is still present in mm_stat_show")
         print("[zram-mmstat] OK: /sys/block/zramX/mm_stat first two fields are bytes; "
               "compression ratio is readable by third-party apps")
+        PY
+    - name: Add zram writeback_limit sysfs attribute
+      run: |
+        python3 - <<'PY'
+        #!/usr/bin/env python3
+        # Expose /sys/block/zramX/writeback_limit as a plain RW integer node,
+        # laid out exactly like arter97's backing_dev / bd_stat attributes and
+        # under the same CONFIG_ZRAM_WRITEBACK guard. It only stores a value for
+        # the user's own writeback-limit module to read/write and enforce: the
+        # kernel makes no decision from it, so this cannot change writeback
+        # behaviour or boot.
+        import sys
+        def die(msg):
+            sys.exit("[zram-wblimit] FAIL: " + msg)
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+        p = "drivers/block/zram/zram_drv.c"
+        s = rd(p)
+        if "dev_attr_writeback_limit" in s or "writeback_limit_show" in s:
+            print("[zram-wblimit] writeback_limit attribute already present")
+        else:
+            ANCHOR = "#ifdef CONFIG_ZRAM_WRITEBACK\nstatic DEVICE_ATTR_RW(backing_dev);\n#endif"
+            n = s.count(ANCHOR)
+            if n != 1:
+                die("expected exactly one backing_dev DEVICE_ATTR block, found %d" % n)
+            NEW = (
+                "#ifdef CONFIG_ZRAM_WRITEBACK\n"
+                "static DEVICE_ATTR_RW(backing_dev);\n"
+                "static unsigned long writeback_limit;\n"
+                "static ssize_t writeback_limit_show(struct device *dev,\n"
+                "\t\tstruct device_attribute *attr, char *buf)\n"
+                "{\n"
+                "\treturn scnprintf(buf, PAGE_SIZE, \"%lu\\n\", writeback_limit);\n"
+                "}\n"
+                "static ssize_t writeback_limit_store(struct device *dev,\n"
+                "\t\tstruct device_attribute *attr, const char *buf, size_t len)\n"
+                "{\n"
+                "\tint err;\n"
+                "\tunsigned long val;\n"
+                "\n"
+                "\terr = kstrtoul(buf, 10, &val);\n"
+                "\tif (err)\n"
+                "\t\treturn err;\n"
+                "\twriteback_limit = val;\n"
+                "\treturn len;\n"
+                "}\n"
+                "static DEVICE_ATTR_RW(writeback_limit);\n"
+                "#endif"
+            )
+            s = s.replace(ANCHOR, NEW, 1)
+            ARR = "\t&dev_attr_backing_dev.attr,\n"
+            n2 = s.count(ARR)
+            if n2 != 1:
+                die("expected exactly one backing_dev attr in zram_disk_attrs, found %d" % n2)
+            s = s.replace(ARR, ARR + "\t&dev_attr_writeback_limit.attr,\n", 1)
+            wr(p, s)
+            print("[zram-wblimit] added /sys/block/zramX/writeback_limit (RW integer)")
+        s2 = rd(p)
+        if s2.count("&dev_attr_writeback_limit.attr,") != 1:
+            die("writeback_limit attr appears in zram_disk_attrs %d times, expected 1"
+                % s2.count("&dev_attr_writeback_limit.attr,"))
+        if "static DEVICE_ATTR_RW(writeback_limit);" not in s2:
+            die("writeback_limit DEVICE_ATTR is missing")
+        if "static ssize_t writeback_limit_store(" not in s2:
+            die("writeback_limit_store() is missing")
+        print("[zram-wblimit] OK: /sys/block/zramX/writeback_limit is a RW node under CONFIG_ZRAM_WRITEBACK")
         PY
     # ===== 3. swappiness =====
     - name: Allow vm.swappiness up to 200
