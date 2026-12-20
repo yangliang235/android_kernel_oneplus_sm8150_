@@ -2403,6 +2403,8 @@ jobs:
           printf 'features=%s%s%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE" "$BR_FEATURE" "$GOV_FEATURE" "$ZR_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
+          # R71 dual-slot reflash reads block= from props via eval after `unset block`.
+          printf 'block=/dev/block/bootdevice/by-name/boot\n'
         } > AnyKernel3/props
 
         # 4) f2fs /data boot fix - faithful reproduction of arter97 R71's on-boot
@@ -2599,70 +2601,13 @@ jobs:
         #     after a short delay to win the race with the ROM's own post_boot.sh zram
         #     setup, which it tears down first. Nothing is written to /system or /vendor
         #     on disk - only sysfs and the boot ramdisk's init.rc trigger.
+        # Boot-time zram enable script REMOVED at the user's request: it did not
+        # take effect on-device (/proc/swaps empty, disksize=0). Kernel-level zram
+        # support (CONFIG_ZRAM, lz4 compressor, manual writeback/limit patches,
+        # CONFIG_CRYPTO_LZ4) is kept so a Magisk module can still drive zram; only
+        # the ramdisk init.rc injection + enable_zram.sh are dropped.
         ZRAM_BOOT=0
-        if [ "$ZRAM_ENABLE" = "1" ]; then
-          ZRAM_BOOT=1
-          ZRAM_BYTES=$((ZRAM_SIZE_MB * 1024 * 1024))
-          mkdir -p AnyKernel3/ramdisk AnyKernel3/patch
-          cat > AnyKernel3/ramdisk/enable_zram.sh <<'ZRAM_EOF'
-        #!/vendor/bin/sh
-        # Enable zram at boot with a fixed compressor. Volatile: sysfs only.
-        exec > /dev/kmsg 2>&1
-        ZRAM=/sys/block/zram0
-        ALG=__ZRAM_ALG__
-        SIZE=__ZRAM_SIZE__
-
-        # boot_completed fires before the ROM's post_boot.sh finishes setting up zram;
-        # give it a moment so our setup wins the race instead of being overwritten.
-        sleep 5
-
-        # Wait for zram0 to appear.
-        w=0
-        while [ ! -d "$ZRAM" ] && [ $w -lt 20 ]; do
-          sleep 1
-          w=$((w + 1))
-        done
-        [ -d "$ZRAM" ] || exit 0
-
-        # If the ROM already swapped zram on (with its own lzo + small size), tear it
-        # down: comp_algorithm and disksize can only change while zram is offline.
-        if grep -q zram /proc/swaps; then
-          swapoff /dev/block/zram0 2>/dev/null
-        fi
-        echo 0 > "$ZRAM/disksize" 2>/dev/null
-
-        # comp_algorithm must be set before disksize != 0.
-        if grep -qw "$ALG" "$ZRAM/comp_algorithm" 2>/dev/null; then
-          echo "$ALG" > "$ZRAM/comp_algorithm" 2>/dev/null || exit 0
-        fi
-        echo "$SIZE" > "$ZRAM/disksize" 2>/dev/null || exit 0
-        mkswap /dev/block/zram0 >/dev/null 2>&1 || exit 0
-        swapon /dev/block/zram0 2>/dev/null || exit 0
-        echo "zram-enable: alg=$(cat $ZRAM/comp_algorithm) size=$(cat $ZRAM/disksize) swap=$(grep zram /proc/swaps)"
-        ZRAM_EOF
-          sed -i -e "s/__ZRAM_ALG__/$ZRAM_COMP_ALG/" -e "s/__ZRAM_SIZE__/$ZRAM_BYTES/" AnyKernel3/ramdisk/enable_zram.sh
-          chmod 0755 AnyKernel3/ramdisk/enable_zram.sh
-
-          cat > AnyKernel3/patch/zram_init.rc <<'ZRAM_RC_EOF'
-        # zram-enable: bring zram up with lz4, after /vendor is mounted
-        on property:sys.boot_completed=1
-            exec_background u:r:init:s0 root root -- /vendor/bin/sh /enable_zram.sh
-        ZRAM_RC_EOF
-
-          cat > AnyKernel3/patch/zram_flash.sh <<'ZRAM_FLASH_EOF'
-        # Flash-time wiring for boot-time zram enable.
-        set_perm 0 0 0755 "$ramdisk/enable_zram.sh"
-        if ! grep -q 'zram-enable' "$ramdisk/init.rc" 2>/dev/null; then
-          cat "$patch/zram_init.rc" >> "$ramdisk/init.rc"
-        fi
-        ui_print "- zram-enable: __ZRAM_ALG__, __ZRAM_SIZE_MB__MB at boot"
-        ZRAM_FLASH_EOF
-          chmod 0755 AnyKernel3/patch/zram_flash.sh
-          sed -i -e "s/__ZRAM_ALG__/$ZRAM_COMP_ALG/" -e "s/__ZRAM_SIZE_MB__/$ZRAM_SIZE_MB/" AnyKernel3/patch/zram_flash.sh
-          echo "zram-enable: prepared boot-time zram ($ZRAM_COMP_ALG, ${ZRAM_SIZE_MB}MB)"
-        else
-          echo "zram-enable: ZRAM_ENABLE=0 - leaving zram disabled"
-        fi
+        echo "zram-enable: boot-time enable script removed (kernel zram support kept)"
 
         # 5) anykernel.sh: Image.gz is the kernel; `dtb` is the dt segment when present.
         #    To inject files from AnyKernel3/ramdisk/ we must unpack AND repack the ramdisk,
@@ -2734,12 +2679,33 @@ jobs:
           '' \
           '. tools/ak3-core.sh;' \
           '' \
+          'install() {' \
           "$AK_DUMP" \
           "$AK_F2FS" \
           "$AK_GOV" \
           "$AK_ZRAM" \
           "$AK_PERMS" \
           "$AK_WRITE" \
+          '}' \
+          '' \
+          'install;' \
+          '' \
+          '# Flash BOTH A/B slots - arter97 R71 dual-slot logic. Only deviation:' \
+          '# reset_ak keep (not bare reset_ak) - bare reset_ak does `rm -rf $patch`,' \
+          '# which would delete our f2fs/brain/gov flash scripts before the 2nd slot.' \
+          '# keep preserves $patch so both slots get the same ramdisk injection.' \
+          'case $is_slot_device in' \
+          '  1|auto)' \
+          '    ui_print " ";' \
+          '    ui_print "Installing to the secondary slot";' \
+          '    slot_select=inactive;' \
+          '    unset block;' \
+          '    eval $(cat $home/props | grep '"'"'^block='"'"' | grep -v '"'"'\.'"'"');' \
+          '    reset_ak keep;' \
+          '    install;' \
+          '  ;;' \
+          'esac' \
+          '' \
           '## end boot install' \
           > AnyKernel3/anykernel.sh
         # Suffix the name so the dt / no-dt and rekernel / no-rekernel A/B builds
