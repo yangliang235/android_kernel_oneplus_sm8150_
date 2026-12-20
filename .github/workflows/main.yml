@@ -235,6 +235,28 @@ jobs:
       # started later still reconfigures it (its own size + backing_dev + writeback),
       # so this value must stay small and must not fight the module.
       ZRAM_SIZE_MB: "4096"
+      # Battery: make /sys/class/power_supply/{main,battery}/voltage_max writable
+      # so a Magisk module can set the charge float voltage at runtime (e.g.
+      # echo 4520000 > .../voltage_max for a 4.52V high-voltage single cell).
+      # On SM8150/OOS10 both psy are provided by qpnp-smb5.c; its .set_property
+      # ALREADY writes the real float voltage for VOLTAGE_MAX (main: param.fv;
+      # battery: fv_votable BATT_PROFILE_VOTER) - the node is only read-only because
+      # the two *_prop_is_writeable() callbacks do not list VOLTAGE_MAX. This just
+      # adds that one case to each. This does NOT hardcode any voltage: the value
+      # is fully controlled by the module at runtime.
+      # "1" (default): make voltage_max writable; "0": leave as stock (read-only).
+      BATT_VMAX_WRITABLE: "1"
+      # Battery capacity unlock: report BATT_CAPACITY_MAH mAh (e.g. 5000) instead of
+      # the cell's nominal capacity. The fuel gauge (qpnp-fg-gen4) does not have a
+      # hardcoded 3800 constant: it reads nominal capacity from SRAM NOM_CAP_WORD
+      # and learned/actual capacity from ACT_BATT_CAP, then computes displayed
+      # charge_now / charge_full from those (cc_soc * cap_uah / CC_SOC_30BIT).
+      # This patch overrides BOTH sources in the driver so every mAh conversion
+      # reported to Android scales to the new cell, without touching vendor/dtbo.
+      # The profile/OCV curve is in vendor dtbo (untouched) - this changes the
+      # capacity accounting, not the fuel-gauge voltage curve.
+      # "0": stock (profile capacity). "N": report N mAh (N>0).
+      BATT_CAPACITY_MAH: "5000"
       # WiFi: match the vendor wlan.ko's vermagic byte-for-byte by patching
       # include/linux/vermagic.h: stamp "modversions" AND pin the version token to
       # 4.14.117-perf+. The vendor ko is built for 4.14.117-perf+; this tree is
@@ -1956,6 +1978,268 @@ jobs:
                 fh.write(stub)
             print("[wlanabi] added cnss_set_fw_version no-op stub to "
                   "kernel/wifi_abi_export.c")
+        PY
+    # ===== Battery: make voltage_max writable (runtime-controlled charge voltage) =====
+    - name: Make battery/main voltage_max writable
+      if: env.BATT_VMAX_WRITABLE == '1'
+      run: |
+        set -eu
+        python - <<'PY'
+        import re, sys
+        MARK = "workflow-vmax"
+        p = "drivers/power/supply/qcom/qpnp-smb5.c"
+        s = open(p, encoding="utf-8", errors="replace").read()
+
+        # Both "main" and "battery" psy live in qpnp-smb5.c on SM8150/OOS10.
+        # Their .set_property callbacks already handle POWER_SUPPLY_PROP_VOLTAGE_MAX
+        # and write the real hardware float voltage:
+        #   main    -> smblib_set_charge_param(chg, &chg->param.fv, val->intval)
+        #   battery -> vote(chg->fv_votable, BATT_PROFILE_VOTER, true, val->intval)
+        # The nodes are read-only only because *_prop_is_writeable() omits the
+        # property. Add a single case to each walker so a Magisk module can write
+        # any float voltage at runtime. No voltage value is hardcoded here.
+        funcs = ["smb5_usb_main_prop_is_writeable", "smb5_batt_prop_is_writeable"]
+        for fn in funcs:
+            # Locate the function body, bounded by its own closing brace.
+            m = re.search(r"static\s+int\s+" + re.escape(fn) +
+                          r"\s*\([^)]*\)\s*\{", s)
+            if not m:
+                sys.exit("[vmax] FAIL: " + fn + " not found in " + p)
+            i = m.start()
+            depth = 0
+            j = m.end() - 1
+            while j < len(s):
+                if s[j] == "{":
+                    depth += 1
+                elif s[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            body = s[i:j + 1]
+            if "POWER_SUPPLY_PROP_VOLTAGE_MAX" in body:
+                print("[vmax] " + fn + ": VOLTAGE_MAX already writeable, skip")
+                continue
+            # Insert the case right after the opening brace of the switch.
+            # Both functions switch on psp; anchor on "switch (psp) {".
+            nb, n = re.subn(
+                r"(switch\s*\(\s*psp\s*\)\s*\{)",
+                r"\1\n\tcase POWER_SUPPLY_PROP_VOLTAGE_MAX:\n\t\treturn 1;",
+                body, count=1)
+            if n != 1:
+                sys.exit("[vmax] FAIL: no 'switch (psp)' in " + fn)
+            s = s[:i] + nb + s[j + 1:]
+            print("[vmax] " + fn + ": added VOLTAGE_MAX writeable case")
+
+        if "/* " + MARK + " */" not in s:
+            s = "/* " + MARK + " : voltage_max writeable for runtime module control */\n" + s
+        open(p, "w", encoding="utf-8", newline="").write(s)
+
+        # Strict self-check: both functions must now list VOLTAGE_MAX as writeable.
+        s2 = open(p, encoding="utf-8", errors="replace").read()
+        missing = [f for f in funcs if not re.search(
+            r"static\s+int\s+" + re.escape(f) + r"\s*\([^)]*\)\s*\{.*?POWER_SUPPLY_PROP_VOLTAGE_MAX.*?\}",
+            s2, re.S)]
+        if missing:
+            sys.exit("[vmax] FAIL self-check: not writeable: " + ", ".join(missing))
+        print("[vmax] OK: main + battery voltage_max are writeable")
+        PY
+    # ===== Battery: unlock reported capacity to BATT_CAPACITY_MAH =====
+    - name: Unlock battery capacity to ${{ env.BATT_CAPACITY_MAH }} mAh
+      if: env.BATT_CAPACITY_MAH != '0' && env.BATT_CAPACITY_MAH != ''
+      env:
+        CAP_MAH: "${{ env.BATT_CAPACITY_MAH }}"
+      run: |
+        set -eu
+        python - <<'PY'
+        import os, re, sys
+        MARK = "workflow-battcap"
+        cap_mah = int(os.environ["CAP_MAH"])
+        if cap_mah <= 0:
+            print("[battcap] CAP_MAH<=0, nothing to do")
+            sys.exit(0)
+        cap_uah = cap_mah * 1000
+        p = "drivers/power/supply/qcom/qpnp-fg-gen4.c"
+        s = open(p, encoding="utf-8", errors="replace").read()
+
+        # fg-gen4 has no fixed mAh constant. It reads nominal capacity from SRAM
+        # NOM_CAP_WORD (buf*1000 uAh) and learned/actual capacity from ACT_BATT_CAP,
+        # then every displayed mAh is cc_soc*cap_uah/CC_SOC_30BIT. Override BOTH
+        # sources at their read functions so charge_now / charge_full / charge_counter
+        # all report the new cell. Do NOT touch vendor dtbo (OCV profile untouched).
+        #
+        # Helper: locate a C function by name (brace-matched) and return (start,end).
+        def span(src, sig_regex):
+            m = re.search(sig_regex, src)
+            if not m:
+                return None
+            j = m.end() - 1  # at '{'
+            depth = 0
+            while j < len(src):
+                if src[j] == "{":
+                    depth += 1
+                elif src[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return (m.start(), j + 1)
+                j += 1
+            return None
+
+        done = []
+
+        # 1) nominal capacity read -> force cap_uah right before return 0 in the getter.
+        sp = span(s, r"static\s+int\s+fg_gen4_get_nominal_capacity\s*\([^)]*\)\s*\{")
+        if not sp:
+            sys.exit("[battcap] FAIL: fg_gen4_get_nominal_capacity not found")
+        body = s[sp[0]:sp[1]]
+        if MARK not in body:
+            # Inject after the SRAM->uAh assignment line, before fg_dbg/return.
+            nb, n = re.subn(
+                r"(\*nom_cap_uah\s*=\s*\([^;]*\)\s*\*\s*1000\s*;)",
+                r"\1\n\t/* " + MARK + " */\n\t*nom_cap_uah = " + str(cap_uah) + "LL;",
+                body, count=1)
+            if n != 1:
+                sys.exit("[battcap] FAIL: nominal cap assignment anchor not found")
+            s = s[:sp[0]] + nb + s[sp[1]:]
+        done.append("nominal")
+
+        # 2) learned (actual) capacity read -> force cap_uah before return.
+        sp = span(s, r"static\s+int\s+fg_gen4_get_learned_capacity\s*\([^;]*?\)\s*\{")
+        if not sp:
+            sys.exit("[battcap] FAIL: fg_gen4_get_learned_capacity not found")
+        body = s[sp[0]:sp[1]]
+        if MARK not in body:
+            # Two assignment branches (nvmem / sram). Override at the tail instead,
+            # right before the final "return 0;".
+            k = body.rfind("return 0;")
+            if k < 0:
+                sys.exit("[battcap] FAIL: no return 0 in learned getter")
+            inject = ("\t/* " + MARK + " */\n\t*learned_cap_uah = " +
+                      str(cap_uah) + "LL;\n\t")
+            body = body[:k] + inject + body[k:]
+            s = s[:sp[0]] + body + s[sp[1]:]
+        done.append("learned")
+
+        # 3) profile-load writes nominal into ACT_BATT_CAP at boot via
+        #    store_learned_capacity(nom_cap_uah). Override that argument too so a
+        #    later re-read cannot reset the learned capacity to 3800.
+        sp = span(s, r"static\s+int\s+fg_gen4_store_learned_capacity\s*\([^;]*?\)\s*\{")
+        if sp:
+            body = s[sp[0]:sp[1]]
+            if MARK not in body:
+                # Force the value being stored, right after cc_mah is computed.
+                nb, n = re.subn(
+                    r"(cc_mah\s*=\s*div64_s64\s*\([^;]*\)\s*;)",
+                    r"\1\n\t/* " + MARK + " */\n\tcc_mah = " + str(cap_mah) + ";",
+                    body, count=1)
+                if n == 1:
+                    s = s[:sp[0]] + nb + s[sp[1]:]
+                    done.append("store")
+                else:
+                    print("[battcap] NOTE: store_learned_capacity anchor not matched (non-fatal)")
+            else:
+                done.append("store")
+
+        open(p, "w", encoding="utf-8", newline="").write(s)
+
+        # Strict self-check: both getter functions must contain the marker.
+        s2 = open(p, encoding="utf-8", errors="replace").read()
+        bad = []
+        for name in ("fg_gen4_get_nominal_capacity", "fg_gen4_get_learned_capacity"):
+            sp = span(s2, r"static\s+int\s+" + name + r"\s*\([^;]*?\)\s*\{")
+            if not sp or MARK not in s2[sp[0]:sp[1]]:
+                bad.append(name)
+        if bad:
+            sys.exit("[battcap] FAIL self-check: " + ", ".join(bad))
+        print("[battcap] OK: reported capacity -> " + str(cap_mah) +
+              " mAh (overridden: " + ",".join(done) + ")")
+        PY
+    # ===== Battery: make charge_full / charge_full_design module-writable =====
+    - name: Make charge_full writable
+      run: |
+        set -eu
+        python - <<'PY'
+        import sys
+        MARK = "workflow-cap-rw"
+        p = "drivers/power/supply/power_supply_sysfs.c"
+        s = open(p, encoding="utf-8", errors="replace").read()
+        if MARK in s:
+            print("[cap-rw] already patched, skip")
+            sys.exit(0)
+
+        # The vendor charger/fg drivers have NO .set_property for CHARGE_FULL, so a
+        # plain sysfs echo returns -EINVAL. Implement a per-psy software override in
+        # the power_supply core: store() captures the value, show() returns it first.
+        # Only battery/main psy are affected. Unit is uAh (1 mAh = 1000), matching
+        # the standard charge_full sysfs ABI, so a Magisk module can do:
+        #   echo 5000000 > /sys/class/power_supply/battery/charge_full
+        # and read the same value back. No capacity value is hardcoded here.
+        helper_lines = [
+            "",
+            "/* [workflow-cap-rw] per-psy override for charge_full, set by Magisk module */",
+            "struct wf_cap_ov {",
+            "    struct power_supply *psy;",
+            "    long full_uah;",
+            "    struct list_head list;",
+            "};",
+            "static LIST_HEAD(wf_cap_ov_list);",
+            "static DEFINE_MUTEX(wf_cap_ov_lock);",
+            "static struct wf_cap_ov *wf_cap_ov_get(struct power_supply *psy, int create)",
+            "{",
+            "    struct wf_cap_ov *e;",
+            "    mutex_lock(&wf_cap_ov_lock);",
+            "    list_for_each_entry(e, &wf_cap_ov_list, list)",
+            "        if (e->psy == psy) { mutex_unlock(&wf_cap_ov_lock); return e; }",
+            "    mutex_unlock(&wf_cap_ov_lock);",
+            "    if (!create) return NULL;",
+            "    e = kzalloc(sizeof(*e), GFP_KERNEL);",
+            "    if (!e) return NULL;",
+            "    e->psy = psy;",
+            "    e->full_uah = -1;",
+            "    mutex_lock(&wf_cap_ov_lock);",
+            "    list_add(&e->list, &wf_cap_ov_list);",
+            "    mutex_unlock(&wf_cap_ov_lock);",
+            "    return e;",
+            "}",
+            "",
+        ]
+        helper = "\n".join(helper_lines)
+        inc = '#include "power_supply.h"'
+        if inc not in s:
+            sys.exit("[cap-rw] FAIL: include anchor not found")
+        add = "\n#include <linux/slab.h>\n#include <linux/list.h>\n#include <linux/mutex.h>\n" + helper
+        s = s.replace(inc, inc + add, 1)
+
+        # 1) is_visible: force charge_full writable for battery/main psy.
+        old = "\tfor (i = 0; i < psy->desc->num_properties; i++) {\n\t\tint property = psy->desc->properties[i];\n\t\tif (property == attrno) {"
+        guard = "\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    attrno == POWER_SUPPLY_PROP_CHARGE_FULL)\n\t\tmode |= S_IWUSR;\n"
+        if old not in s:
+            sys.exit("[cap-rw] FAIL: is_visible anchor not found")
+        s = s.replace(old, guard + old, 1)
+
+        # 2) show(): return override first for charge_full on battery/main.
+        old = "\tunion power_supply_propval value;\n\n\tif (off == POWER_SUPPLY_PROP_TYPE) {"
+        show = "\tunion power_supply_propval value;\n\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    off == POWER_SUPPLY_PROP_CHARGE_FULL) {\n\t\tstruct wf_cap_ov *e = wf_cap_ov_get(psy, 0);\n\t\tif (e && e->full_uah >= 0)\n\t\t\treturn sprintf(buf, \"%d\\n\", e->full_uah);\n\t}\n\n\tif (off == POWER_SUPPLY_PROP_TYPE) {"
+        if old not in s:
+            sys.exit("[cap-rw] FAIL: show anchor not found")
+        s = s.replace(old, show, 1)
+
+        # 3) store(): capture writes to charge_full on battery/main.
+        old = "\tunion power_supply_propval value;\n\n\t/* maybe it is a enum property? */"
+        store = "\tunion power_supply_propval value;\n\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    off == POWER_SUPPLY_PROP_CHARGE_FULL) {\n\t\tlong cap;\n\t\tif (kstrtol(buf, 10, &cap) == 0) {\n\t\t\tstruct wf_cap_ov *e = wf_cap_ov_get(psy, 1);\n\t\t\tif (e) e->full_uah = cap;\n\t\t\treturn count;\n\t\t}\n\t}\n\n\t/* maybe it is a enum property? */"
+        if old not in s:
+            sys.exit("[cap-rw] FAIL: store anchor not found")
+        s = s.replace(old, store, 1)
+
+        open(p, "w", encoding="utf-8", newline="").write(s)
+
+        # Self-check: all hooks present.
+        s2 = open(p, encoding="utf-8", errors="replace").read()
+        need = ["wf_cap_ov_list", "mode |= S_IWUSR", "e->full_uah"]
+        bad = [x for x in need if x not in s2]
+        if bad:
+            sys.exit("[cap-rw] FAIL self-check: " + ", ".join(bad))
+        print("[cap-rw] OK: charge_full is module-writable (uAh)")
         PY
     - name: Configure kernel
       run: |
