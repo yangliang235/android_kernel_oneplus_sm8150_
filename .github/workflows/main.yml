@@ -1821,6 +1821,123 @@ jobs:
             die("sh -n %s: %s" % (p, r.stderr.decode("utf-8", "replace").strip()))
         print("[kallsyms] OK: kallsyms is handed the defined symbols from _text up")
         PY
+    - name: Export legacy symbols required by vendor wlan.ko
+      run: |
+        set -eu
+        python3 - <<'PY'
+        import os
+        import re
+        import subprocess
+        import sys
+        import textwrap
+
+        MARK = "workflow-wlanabi"
+        def die(msg):
+            sys.exit("[wlanabi] FAIL: " + msg)
+
+        # 1) Force the full refcount API. arm64 selects ARCH_HAS_REFCOUNT_FULL, which
+        #    hides CONFIG_REFCOUNT_FULL from Kconfig; olddefconfig then drops it and
+        #    lib/refcount.c compiles out the EXPORT_SYMBOL(refcount_inc/dec/...) block.
+        #    Make that block unconditional in BOTH the header (extern declarations) and
+        #    the .c file (definitions), so they always agree whatever Kconfig decides.
+        forced = "#if 1 /* " + MARK + ": full refcount API for vendor wlan.ko */"
+        for path in ("lib/refcount.c", "include/linux/refcount.h"):
+            if not os.path.exists(path):
+                die(path + " is missing")
+            text = open(path, "r", newline="").read()
+            if forced in text:
+                print("[wlanabi] " + path + ": refcount already forced")
+                continue
+            needle = "#ifdef CONFIG_REFCOUNT_FULL"
+            n = text.count(needle)
+            if n != 1:
+                die("%s: expected exactly one '%s', found %d" % (path, needle, n))
+            open(path, "w", newline="").write(text.replace(needle, forced, 1))
+            print("[wlanabi] " + path + ": forced full refcount API")
+
+        # 2) Out-of-line exports for helpers that are static inline in 4.14 headers.
+        #    Rename the static inline bodies to private names while the headers are
+        #    included, then define public wrappers that forward to them. Signatures are
+        #    taken verbatim from jiffies.h / time.h on this tree.
+        abi_c = textwrap.dedent("""\
+        /* [workflow-wlanabi] ABI exports for vendor-built wlan.ko / rmnet_perf.ko.
+         * Those modules were compiled against 4.14.117 where these helpers were real
+         * EXPORT_SYMBOL functions. On this 4.14.233 tree they are static inline, so
+         * insmod fails with "Unknown symbol ...". Renaming them while the headers are
+         * included lets us provide global exported copies without editing the headers
+         * used by the rest of the kernel. */
+        #define jiffies_to_msecs         __wlanabi_jiffies_to_msecs
+        #define __msecs_to_jiffies       __wlanabi_msecs_to_jiffies
+        #define __usecs_to_jiffies       __wlanabi_usecs_to_jiffies
+        #define ns_to_timespec           __wlanabi_ns_to_timespec
+        #define set_normalized_timespec  __wlanabi_set_normalized_timespec
+        #include <linux/export.h>
+        #include <linux/jiffies.h>
+        #include <linux/time.h>
+        #undef set_normalized_timespec
+        #undef ns_to_timespec
+        #undef __usecs_to_jiffies
+        #undef __msecs_to_jiffies
+        #undef jiffies_to_msecs
+
+        unsigned int jiffies_to_msecs(const unsigned long j)
+        { return __wlanabi_jiffies_to_msecs(j); }
+        EXPORT_SYMBOL(jiffies_to_msecs);
+
+        unsigned long __msecs_to_jiffies(const unsigned int m)
+        { return __wlanabi_msecs_to_jiffies(m); }
+        EXPORT_SYMBOL(__msecs_to_jiffies);
+
+        unsigned long __usecs_to_jiffies(const unsigned int u)
+        { return __wlanabi_usecs_to_jiffies(u); }
+        EXPORT_SYMBOL(__usecs_to_jiffies);
+
+        struct timespec ns_to_timespec(const s64 nsec)
+        { return __wlanabi_ns_to_timespec(nsec); }
+        EXPORT_SYMBOL(ns_to_timespec);
+
+        void set_normalized_timespec(struct timespec *ts, time_t sec, s64 nsec)
+        { __wlanabi_set_normalized_timespec(ts, sec, nsec); }
+        EXPORT_SYMBOL(set_normalized_timespec);
+        """)
+        open("kernel/wifi_abi_export.c", "w", newline="").write(abi_c)
+        print("[wlanabi] wrote kernel/wifi_abi_export.c")
+
+        mk = "kernel/Makefile"
+        s = open(mk, "r", newline="").read()
+        if "wifi_abi_export.o" not in s:
+            open(mk, "w", newline="").write(
+                s.rstrip("\n") + "\n\n# " + MARK + "\nobj-y += wifi_abi_export.o\n")
+        print("[wlanabi] kernel/Makefile: obj-y += wifi_abi_export.o")
+
+        # 3) cnss_set_fw_version is a Qualcomm CNSS driver function. If this tree
+        #    defines it, add the missing EXPORT_SYMBOL at end of file (the definition
+        #    is already in scope there). If not, it must come from a vendor ko and
+        #    the compile-time self-check will report it.
+        found = None
+        try:
+            r = subprocess.run(
+                ["grep", "-rl", "--include=*.c", "cnss_set_fw_version", "drivers", "techpack"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for f in r.stdout.split():
+                t = open(f, "r", errors="replace").read()
+                if re.search(r"\bcnss_set_fw_version\s*\(", t):
+                    found = f
+                    break
+        except Exception as e:
+            print("[wlanabi] cnss search skipped: " + str(e))
+        if found:
+            t = open(found, "r", newline="").read()
+            if "EXPORT_SYMBOL(cnss_set_fw_version)" not in t:
+                open(found, "w", newline="").write(
+                    t.rstrip("\n") + "\n\n/* " + MARK + " */\nEXPORT_SYMBOL(cnss_set_fw_version);\n")
+                print("[wlanabi] exported cnss_set_fw_version from " + found)
+            else:
+                print("[wlanabi] cnss_set_fw_version already exported")
+        else:
+            print("[wlanabi] NOTE: cnss_set_fw_version not defined in kernel tree "
+                  "(expected from a vendor ko); self-check will report it")
+        PY
     - name: Configure kernel
       run: |
         set -eu
@@ -2166,19 +2283,20 @@ jobs:
           echo "wifi: module signature verification OFF (vendor wlan.ko will load)"
         fi
         if [ "$FIX_WIFI_REFCOUNT_FULL" = "1" ]; then
-          # arch/arm64/Kconfig selects ARCH_HAS_REFCOUNT_FULL, so olddefconfig may
-          # recompute REFCOUNT_FULL from Kconfig dependencies and drop our forced =y
-          # (the override warning at the appended line is the tell). Do NOT hard-fail
-          # here: the definitive check is whether the built kernel actually exports
-          # refcount_inc in /proc/kallsyms. Report the final state and keep building.
-          echo "wifi: REFCOUNT_FULL final config state:"
-          grep -n 'REFCOUNT_FULL' out/.config || echo "  (symbol absent from .config)"
-          if grep -q '^CONFIG_REFCOUNT_FULL=y$' out/.config; then
-            echo "wifi: CONFIG_REFCOUNT_FULL=y (exports refcount_inc/dec/... for wlan.ko)"
-          else
-            echo "wifi: WARNING CONFIG_REFCOUNT_FULL is not =y after olddefconfig;"
-            echo "wifi: verify 'refcount_inc' in /proc/kallsyms after boot."
-          fi
+          # arch/arm64/Kconfig selects ARCH_HAS_REFCOUNT_FULL, which HIDES
+          # CONFIG_REFCOUNT_FULL from Kconfig; olddefconfig always drops our forced =y
+          # no matter what we write in .config (the symbol is invisible on arm64).
+          # So we do NOT rely on the Kconfig symbol here: the "Export legacy symbols"
+          # step already rewrote lib/refcount.c AND include/linux/refcount.h to make
+          # the full refcount API unconditional (#if 1). refcount_inc/dec are therefore
+          # compiled and EXPORT_SYMBOL'd regardless of this .config line. Report the
+          # Kconfig state for information only; the compile-time self-check in the
+          # build step is the authoritative verification.
+          echo "wifi: REFCOUNT_FULL Kconfig state (informational):"
+          grep -n 'REFCOUNT_FULL' out/.config || echo "  (symbol absent from .config - expected on arm64)"
+          grep -q 'workflow-wlanabi: full refcount API' lib/refcount.c \
+            && echo "wifi: full refcount API forced in source (refcount_inc/dec will export)" \
+            || { echo "wifi: ERROR full refcount source patch missing"; exit 1; }
         fi
         if ! grep -q '^# CONFIG_SECURITY_SMACK is not set$' out/.config; then
           echo "CONFIG_SECURITY_SMACK is still enabled after olddefconfig - something selects it?"
@@ -2317,6 +2435,37 @@ jobs:
         # shell: bash runs with pipefail, so the step ends with make's exit status; the log
         # is kept for the "Report build errors" step
         make $KERNEL_CMDLINE CC="ccache aarch64-linux-gnu-gcc" -k -j$(nproc --all) 2>&1 | tee build.log
+        # ---- compile-time ABI self-check: the whole point of the source patches ----
+        # The vendor wlan.ko / rmnet_perf.ko import these 7 symbols. If any is missing
+        # from vmlinux the kernel will boot but WiFi will fail with "Unknown symbol",
+        # so fail the build HERE instead of shipping a broken zip that has to be flashed
+        # and re-tested by hand. nm reads the final linked vmlinux (T/t/D/d = defined).
+        if [ "$FIX_WIFI_REFCOUNT_FULL" = "1" ]; then
+          echo "== wlan.ko ABI symbol self-check (vmlinux) =="
+          WLANABI_MISSING=
+          for sym in refcount_inc refcount_dec jiffies_to_msecs __msecs_to_jiffies \
+                     __usecs_to_jiffies ns_to_timespec set_normalized_timespec; do
+            if aarch64-linux-gnu-nm out/vmlinux | grep -qE " [TtDd] $sym$"; then
+              echo "  [OK]      $sym"
+            else
+              echo "  [MISSING] $sym"
+              WLANABI_MISSING="$WLANABI_MISSING $sym"
+            fi
+          done
+          # cnss_set_fw_version is optional here: it may legitimately be provided by a
+          # separate vendor CNSS module at runtime, so report but do not fail on it.
+          if aarch64-linux-gnu-nm out/vmlinux | grep -qE " [TtDd] cnss_set_fw_version$"; then
+            echo "  [OK]      cnss_set_fw_version"
+          else
+            echo "  [INFO]    cnss_set_fw_version not in vmlinux (may come from a vendor ko)"
+          fi
+          if [ -n "$WLANABI_MISSING" ]; then
+            echo "wlan.ko ABI FAIL - symbols not exported by vmlinux:$WLANABI_MISSING"
+            echo "WiFi would fail with 'Unknown symbol'; aborting packaging."
+            exit 1
+          fi
+          echo "wlan.ko ABI OK - all required kernel symbols are exported"
+        fi
         ls -la out/arch/arm64/boot/Image.gz
         echo "kernel release: $(cat out/include/generated/utsrelease.h)"
         # What kallsyms was handed, lowest addresses first: the first line has to be _text
