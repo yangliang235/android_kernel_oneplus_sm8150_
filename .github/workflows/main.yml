@@ -2080,23 +2080,23 @@ jobs:
         # the build steps that follow only run syncconfig, which regenerates headers
         # from .config but keeps the user's explicit values, so this state is kept.
         if [ "$FIX_WIFI_MODULE_SIG" = "1" ] && [ "$WIFI_USE_ARTER97_CONFIG" = "1" ]; then
-          python3 - <<'PY'
-          import re
-          p = "out/.config"
-          with open(p, "r", newline="") as f:
-              s = f.read()
-          names = ["CONFIG_MODULE_SIG", "CONFIG_MODULE_SIG_FORCE", "CONFIG_MODULE_SIG_ALL"]
-          for n in names:
-              s = re.sub(r"(?m)^" + re.escape(n) + r"=[ym]\r?\n", "", s)
-          lines = s.splitlines()
-          for n in names:
-              marker = "# " + n + " is not set"
-              if marker not in lines:
-                  lines.append(marker)
-          with open(p, "w", newline="") as f:
-              f.write("\n".join(lines) + "\n")
-          for n in names:
-              print("[wifi-sig] " + n + " -> not set (post-olddefconfig)")
+        python3 - <<'PY'
+        import re
+        p = "out/.config"
+        with open(p, "r", newline="") as f:
+            s = f.read()
+        names = ["CONFIG_MODULE_SIG", "CONFIG_MODULE_SIG_FORCE", "CONFIG_MODULE_SIG_ALL"]
+        for n in names:
+            s = re.sub(r"(?m)^" + re.escape(n) + r"=[ym]\r?\n", "", s)
+        lines = s.splitlines()
+        for n in names:
+            marker = "# " + n + " is not set"
+            if marker not in lines:
+                lines.append(marker)
+        with open(p, "w", newline="") as f:
+            f.write("\n".join(lines) + "\n")
+        for n in names:
+            print("[wifi-sig] " + n + " -> not set (post-olddefconfig)")
         PY
         fi
         REQ="
