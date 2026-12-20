@@ -1075,7 +1075,10 @@ jobs:
         # do_writeback() over every ZRAM_IDLE page at once, and NO idle/writeback nodes.
         # So the script's `echo all>idle` / `echo idle>writeback` were silent no-ops.
         # This step:
-        #   1) disable the automatic writer (gate zram_wb_fb_work);
+        #   1) HARD-disable the automatic writer: make do_writeback() a no-op and
+        #      zram_wb_fb_work() return immediately, so the stock touch-clock/screen-off
+        #      writer can never submit a backing-device BIO. (A bool gate is not enough:
+        #      the fb notifier queues the worker directly and races the manual path.)
         #   2) add upstream idle_store   : `echo all > /sys/block/zram0/idle`
         #   3) add upstream writeback_store: `echo idle|huge > .../writeback`, with REAL
         #      limit enforcement: decrement the existing writeback_limit by one page per
@@ -1089,23 +1092,39 @@ jobs:
         p = "drivers/block/zram/zram_drv.c"
         s = open(p).read()
         # Idempotency: a second run against an already-patched tree must be a no-op.
-        if "static ssize_t writeback_store(" in s and "zram_auto_wb_disabled" in s:
+        if "static ssize_t writeback_store(" in s and "MANUAL_WRITEBACK stock writer hard-disabled" in s:
             print("[zram-wb-port] already ported, skipping")
             sys.exit(0)
 
-        # ---- 1) disable the built-in automatic writeback worker ----
-        A = "\tint ret, id;\n\n\tif (screen_on)\n\t\treturn;\n"
-        if s.count(A) != 1:
-            die("auto-wb worker anchor count=%d" % s.count(A))
-        NEW = ("\tint ret, id;\n\n"
-               "\t/* MANUAL_WRITEBACK: kernel auto writeback off; userspace drives it */\n"
-               "\tif (zram_auto_wb_disabled)\n\t\treturn;\n\n"
-               "\tif (screen_on)\n\t\treturn;\n")
-        s = s.replace(A, NEW, 1)
-        AF = "static void zram_wb_fb_work(struct work_struct *work)\n{"
-        if s.count(AF) != 1:
-            die("zram_wb_fb_work anchor count=%d" % s.count(AF))
-        s = s.replace(AF, "static bool zram_auto_wb_disabled = true;\n" + AF, 1)
+        # ---- 1) HARD-disable the built-in automatic writeback (arter97) ----
+        # This tree ships an fb/touch-clock auto writer: zram_wb_fb_work() ->
+        # do_writeback(), which submits backing-device BIOs on its own. On a
+        # f2fs-backed loop file those BIOs fail ("loop: Write error ... sector 8")
+        # and race the manual path. A runtime bool is not enough because the fb
+        # notifier queues the worker directly; make the two functions true no-ops.
+        # The ported writeback_store()/writeback_store BIO path below is self-contained
+        # and never calls do_writeback(), so it keeps working.
+        DISABLE_MARK = "MANUAL_WRITEBACK stock writer hard-disabled"
+
+        def hard_disable_func(sig, body_first_line, marker):
+            """Insert an unconditional `return` as the first statement of sig's body."""
+            if s.count(sig) != 1:
+                die("stock-wb signature count=%d for %s" % (s.count(sig), marker))
+            i = s.index(sig) + len(sig)
+            # tolerate leading whitespace/newline right after '{'
+            j = i
+            while j < len(s) and s[j] in " \t\r\n":
+                j += 1
+            addition = ("\t/* [%s] stock auto writeback disabled; manual WB only */\n"
+                        "\t%s\n" % (marker, body_first_line))
+            return s[:j] + addition + s[j:]
+
+        # do_writeback() returns 0 (success, no work done) before touching any BIO.
+        s = hard_disable_func("static int do_writeback(struct zram *zram)\n{",
+                              "return 0;", DISABLE_MARK)
+        # zram_wb_fb_work() returns before mark_idle()/do_writeback().
+        s = hard_disable_func("static void zram_wb_fb_work(struct work_struct *work)\n{",
+                              "return;", DISABLE_MARK)
 
         # ---- 2) insert idle_store / writeback_store after the limit nodes ----
         ANC = "static DEVICE_ATTR_RW(writeback_limit_enable);"
@@ -1289,7 +1308,7 @@ jobs:
             ("static DEVICE_ATTR_WO(writeback);", "writeback attr"),
             ("&dev_attr_idle.attr,", "idle in attrs"),
             ("&dev_attr_writeback.attr,", "writeback in attrs"),
-            ("if (zram_auto_wb_disabled)", "auto-wb disabled"),
+            ("MANUAL_WRITEBACK stock writer hard-disabled", "stock writer disabled"),
             ("if (writeback_limit_enable && !writeback_limit)", "limit gate"),
             ("writeback_limit--;", "limit decrement"),
             ("mode == 2 && zram_get_obj_size(zram, index) != PAGE_SIZE", "huge mode"),
@@ -1298,7 +1317,23 @@ jobs:
                 die("missing " + what)
         if v.count("&dev_attr_writeback.attr,") != 1:
             die("writeback attr duplicated")
-        print("[zram-wb-port] OK: idle/writeback nodes ported; writeback_limit enforced; auto WB disabled")
+        # both stock writer functions must carry the no-op marker exactly once
+        n_dis = v.count("MANUAL_WRITEBACK stock writer hard-disabled")
+        if n_dis != 2:
+            die("stock writer hard-disable marker count=%d, expected 2" % n_dis)
+        # and each no-op must be the first statement of its function body
+        for sig, first in [
+            ("static int do_writeback(struct zram *zram)\n{", "\treturn 0;"),
+            ("static void zram_wb_fb_work(struct work_struct *work)\n{", "\treturn;"),
+        ]:
+            pos = v.find(sig)
+            if pos < 0:
+                die("function lost after patch: " + sig.split("(")[0])
+            body = v[pos + len(sig):]
+            stripped = body.lstrip(" \t\r\n")
+            if not stripped.startswith("/* [MANUAL_WRITEBACK stock writer hard-disabled]"):
+                die("no-op not first in body of " + sig.split("(")[0])
+        print("[zram-wb-port] OK: stock writer HARD-disabled (do_writeback+zram_wb_fb_work no-op); idle/writeback ported; limit enforced")
         PY
     # ===== 3. swappiness =====
     - name: Allow vm.swappiness up to 200
@@ -2167,6 +2202,22 @@ jobs:
             print("[cap-rw] already patched, skip")
             sys.exit(0)
 
+        def die(msg):
+            sys.exit("[cap-rw] FAIL: " + msg)
+
+        def insert_after_in_func(src, sig, needle, addition, label):
+            # Locate the function by signature, then the inner anchor INSIDE it.
+            # This avoids brittle multi-line anchors (real tree has blank lines and
+            # extra property_is_writeable logic in the loop body).
+            i = src.find(sig)
+            if i < 0:
+                die("func anchor not found: " + label)
+            k = src.find(needle, i)
+            if k < 0:
+                die("inner anchor not found: " + label)
+            k += len(needle)
+            return src[:k] + addition + src[k:]
+
         # The vendor charger/fg drivers have NO .set_property for CHARGE_FULL, so a
         # plain sysfs echo returns -EINVAL. Implement a per-psy software override in
         # the power_supply core: store() captures the value, show() returns it first.
@@ -2206,39 +2257,47 @@ jobs:
         helper = "\n".join(helper_lines)
         inc = '#include "power_supply.h"'
         if inc not in s:
-            sys.exit("[cap-rw] FAIL: include anchor not found")
-        add = "\n#include <linux/slab.h>\n#include <linux/list.h>\n#include <linux/mutex.h>\n" + helper
+            die("include anchor not found")
+        add = "\n#include <linux/slab.h>\n#include <linux/list.h>\n#include <linux/mutex.h>\n#include <linux/string.h>\n" + helper
         s = s.replace(inc, inc + add, 1)
 
         # 1) is_visible: force charge_full writable for battery/main psy.
-        old = "\tfor (i = 0; i < psy->desc->num_properties; i++) {\n\t\tint property = psy->desc->properties[i];\n\t\tif (property == attrno) {"
-        guard = "\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    attrno == POWER_SUPPLY_PROP_CHARGE_FULL)\n\t\tmode |= S_IWUSR;\n"
-        if old not in s:
-            sys.exit("[cap-rw] FAIL: is_visible anchor not found")
-        s = s.replace(old, guard + old, 1)
+        #    Anchor on the function signature + the POWER_SUPPLY_PROP_TYPE early return,
+        #    which is stable even though the for-loop body has blank lines and extra
+        #    property_is_writeable logic.
+        guard = "\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    attrno == POWER_SUPPLY_PROP_CHARGE_FULL)\n\t\tmode |= S_IWUSR;\n"
+        s = insert_after_in_func(s,
+                "static umode_t power_supply_attr_is_visible(",
+                "\tif (attrno == POWER_SUPPLY_PROP_TYPE)\n\t\treturn mode;\n",
+                guard, "is_visible")
 
         # 2) show(): return override first for charge_full on battery/main.
-        old = "\tunion power_supply_propval value;\n\n\tif (off == POWER_SUPPLY_PROP_TYPE) {"
-        show = "\tunion power_supply_propval value;\n\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    off == POWER_SUPPLY_PROP_CHARGE_FULL) {\n\t\tstruct wf_cap_ov *e = wf_cap_ov_get(psy, 0);\n\t\tif (e && e->full_uah >= 0)\n\t\t\treturn sprintf(buf, \"%d\\n\", e->full_uah);\n\t}\n\n\tif (off == POWER_SUPPLY_PROP_TYPE) {"
-        if old not in s:
-            sys.exit("[cap-rw] FAIL: show anchor not found")
-        s = s.replace(old, show, 1)
+        show = "\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    off == POWER_SUPPLY_PROP_CHARGE_FULL) {\n\t\tstruct wf_cap_ov *e = wf_cap_ov_get(psy, 0);\n\t\tif (e && e->full_uah >= 0)\n\t\t\treturn sprintf(buf, \"%d\\n\", e->full_uah);\n\t}\n"
+        s = insert_after_in_func(s,
+                "static ssize_t power_supply_show_property(",
+                "\tunion power_supply_propval value;\n",
+                show, "show")
 
         # 3) store(): capture writes to charge_full on battery/main.
-        old = "\tunion power_supply_propval value;\n\n\t/* maybe it is a enum property? */"
-        store = "\tunion power_supply_propval value;\n\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    off == POWER_SUPPLY_PROP_CHARGE_FULL) {\n\t\tlong cap;\n\t\tif (kstrtol(buf, 10, &cap) == 0) {\n\t\t\tstruct wf_cap_ov *e = wf_cap_ov_get(psy, 1);\n\t\t\tif (e) e->full_uah = cap;\n\t\t\treturn count;\n\t\t}\n\t}\n\n\t/* maybe it is a enum property? */"
-        if old not in s:
-            sys.exit("[cap-rw] FAIL: store anchor not found")
-        s = s.replace(old, store, 1)
+        store = "\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    off == POWER_SUPPLY_PROP_CHARGE_FULL) {\n\t\tlong cap;\n\t\tif (kstrtol(buf, 10, &cap) == 0) {\n\t\t\tstruct wf_cap_ov *e = wf_cap_ov_get(psy, 1);\n\t\t\tif (e) e->full_uah = cap;\n\t\t\treturn count;\n\t\t}\n\t}\n"
+        s = insert_after_in_func(s,
+                "static ssize_t power_supply_store_property(",
+                "\tunion power_supply_propval value;\n",
+                store, "store")
 
         open(p, "w", encoding="utf-8", newline="").write(s)
 
-        # Self-check: all hooks present.
+        # Self-check: all three hooks landed.
         s2 = open(p, encoding="utf-8", errors="replace").read()
-        need = ["wf_cap_ov_list", "mode |= S_IWUSR", "e->full_uah"]
-        bad = [x for x in need if x not in s2]
+        need = [
+            ("wf_cap_ov_list", "override table"),
+            ("mode |= S_IWUSR", "is_visible hook"),
+            ("wf_cap_ov_get(psy, 0)", "show hook"),
+            ("e->full_uah = cap", "store hook"),
+        ]
+        bad = [what for tok, what in need if tok not in s2]
         if bad:
-            sys.exit("[cap-rw] FAIL self-check: " + ", ".join(bad))
+            die("self-check: " + ", ".join(bad))
         print("[cap-rw] OK: charge_full is module-writable (uAh)")
         PY
     - name: Configure kernel
