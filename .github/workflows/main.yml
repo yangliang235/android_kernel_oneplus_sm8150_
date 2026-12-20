@@ -5,8 +5,9 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #
 # Source   : yangliang235/android_kernel_oneplus_sm8150_ (fork of arter97's
 #            android_kernel_oneplus_sm8150), master (4.14.233, r71)
-# Defconfig: oneplus7-stock_defconfig (arter97's real build config; set
-#            WIFI_USE_ARTER97_CONFIG=0 to fall back to blu_spark_defconfig).
+# Defconfig: blu_spark_defconfig (DEFAULT - user's choice: blu config on the
+#            arter97 source tree. Set WIFI_USE_ARTER97_CONFIG=1 to switch to
+#            oneplus7-stock_defconfig, arter97's real build config).
 #            Proven from R71's IKCFG_ST embedded config: it equals
 #            oneplus7-stock_defconfig exactly; blu differs in 173 ABI-relevant
 #            places. Device testing with a blu-built kernel showed wlan.ko
@@ -262,9 +263,16 @@ jobs:
       # so the ko's symbol ABI follows the arter97 config. MODVERSIONS=y and
       # MODULE_SIG_FORCE=y in that config are forced OFF below (GCC11 link + vendor
       # key); vermagic is pinned either way; Feature OPTS are appended to both.
-      # "1" (default): oneplus7-stock_defconfig (arter97's real config).
-      # "0": blu_spark_defconfig (kept as an A/B toggle).
-      WIFI_USE_ARTER97_CONFIG: "1"
+      # "1": oneplus7-stock_defconfig (arter97's real config).
+      # "0" (default): blu_spark_defconfig - user's choice. The author's stock
+      # blu kernel (blu config on the same arter97 source tree) opens WiFi on
+      # ext4, so build with blu's config while keeping arter97's source + the
+      # EXECPROG f2fs-boot injection (which is independent of defconfig).
+      # NOTE: MODVERSIONS / MODULE_SIG / gzip image format are already OFF/by
+      # default in blu_spark_defconfig, so the arter97-only force-off steps
+      # below becoming no-ops is harmless. vermagic pin + REFCOUNT_FULL + all
+      # feature OPTS are applied regardless of this switch.
+      WIFI_USE_ARTER97_CONFIG: "0"
       # arter97's stock defconfig also enables CONFIG_MODULE_SIG_FORCE=y. The vendor
       # wlan.ko is signed with OOS's key, which a freshly-built kernel does not trust,
       # so modprobe fails "Required key not available" / "PKCS#7 not signed with a
@@ -2391,7 +2399,7 @@ jobs:
           if [ "$F2FS_LIVE_PATCH" = "1" ]; then FF_FEATURE="F2FS-LIVE,"; else FF_FEATURE=""; fi
           if [ "$DISABLE_BRAIN" = "1" ]; then BR_FEATURE="NO-BRAIN,"; else BR_FEATURE=""; fi
           GOV_FEATURE="GOV-$(echo "$DEFAULT_GOVERNOR" | tr '[:lower:]' '[:upper:]'),"
-          if [ "$ZRAM_BOOT" = "1" ]; then ZR_FEATURE="ZRAM-${ZRAM_COMP_ALG}-${ZRAM_SIZE_MB}M,"; else ZR_FEATURE=""; fi
+          if [ "$ZRAM_ENABLE" = "1" ]; then ZR_FEATURE="ZRAM-${ZRAM_COMP_ALG}-${ZRAM_SIZE_MB}M,"; else ZR_FEATURE=""; fi
           printf 'features=%s%s%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE" "$BR_FEATURE" "$GOV_FEATURE" "$ZR_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
