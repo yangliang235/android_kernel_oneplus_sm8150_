@@ -201,17 +201,11 @@ jobs:
       #   newer-backport compression code from data.c/compress.c into a 4.14 f2fs.h/super.c;
       #   it is NOT needed to mount /data and is the only f2fs difference from arter97's kernel.
       F2FS_COMPRESSION: "0"
-      # === A/B TEST BUILD (2026-12-20) ======================================
-      # REKERNEL temporarily OFF to test whether the intermittent Magisk
-      # "reboot to recovery" black screen / Qualcomm crashdump is caused by
-      # Re-Kernel's netfilter hooks racing the shutdown path. EVERYTHING ELSE
-      # (manual writeback, battery 4.52V/5000mAh, WiFi ABI fix, zstd dev,
-      # dual-slot flash, f2fs) is UNCHANGED. If this build reboots to recovery
-      # cleanly every time, Re-Kernel is the culprit - decide later whether to
-      # drop it or fix its hooks. Restore to "1" to re-enable.
-      # "0": do not integrate Re-Kernel (A/B toggle, current test build).
+      # Confirmed by device testing: the boot hang ("卡 rev") is caused by F2FS,
+      # NOT by Re-Kernel or zram dedup. Both are therefore enabled by default again.
+      # "0": do not integrate Re-Kernel (kept only as an A/B toggle).
       # "1" (default): integrate Re-Kernel (network reporting) as before.
-      REKERNEL: "0"
+      REKERNEL: "1"
       # "0": do not enable zram crc32c dedup (kept only as an A/B toggle).
       # "1" (default): enable CONFIG_ZRAM_DEDUP=y as before.
       ZRAM_DEDUP: "1"
@@ -241,33 +235,6 @@ jobs:
       # started later still reconfigures it (its own size + backing_dev + writeback),
       # so this value must stay small and must not fight the module.
       ZRAM_SIZE_MB: "4096"
-      # Battery: make /sys/class/power_supply/{main,battery}/voltage_max writable
-      # so a Magisk module can set the charge float voltage at runtime (e.g.
-      # echo 4520000 > .../voltage_max for a 4.52V high-voltage single cell).
-      # On SM8150/OOS10 both psy are provided by qpnp-smb5.c; its .set_property
-      # ALREADY writes the real float voltage for VOLTAGE_MAX (main: param.fv;
-      # battery: fv_votable BATT_PROFILE_VOTER) - the node is only read-only because
-      # the two *_prop_is_writeable() callbacks do not list VOLTAGE_MAX. This just
-      # adds that one case to each. This does NOT hardcode any voltage: the value
-      # is fully controlled by the module at runtime.
-      # "1" (default): make voltage_max writable; "0": leave as stock (read-only).
-      BATT_VMAX_WRITABLE: "1"
-      # Battery: default charge float voltage in microvolts applied at boot by the
-      # kernel itself (no module needed). 4520000 = 4.52V high-voltage single cell.
-      # The Magisk module can still override this at runtime by writing voltage_max.
-      # "0": keep the stock default (do not change the kernel value).
-      BATT_VMAX_DEFAULT_UV: "4520000"
-      # Battery capacity unlock: report BATT_CAPACITY_MAH mAh (e.g. 5000) instead of
-      # the cell's nominal capacity. The fuel gauge (qpnp-fg-gen4) does not have a
-      # hardcoded 3800 constant: it reads nominal capacity from SRAM NOM_CAP_WORD
-      # and learned/actual capacity from ACT_BATT_CAP, then computes displayed
-      # charge_now / charge_full from those (cc_soc * cap_uah / CC_SOC_30BIT).
-      # This patch overrides BOTH sources in the driver so every mAh conversion
-      # reported to Android scales to the new cell, without touching vendor/dtbo.
-      # The profile/OCV curve is in vendor dtbo (untouched) - this changes the
-      # capacity accounting, not the fuel-gauge voltage curve.
-      # "0": stock (profile capacity). "N": report N mAh (N>0).
-      BATT_CAPACITY_MAH: "5000"
       # WiFi: match the vendor wlan.ko's vermagic byte-for-byte by patching
       # include/linux/vermagic.h: stamp "modversions" AND pin the version token to
       # 4.14.117-perf+. The vendor ko is built for 4.14.117-perf+; this tree is
@@ -1086,10 +1053,7 @@ jobs:
         # do_writeback() over every ZRAM_IDLE page at once, and NO idle/writeback nodes.
         # So the script's `echo all>idle` / `echo idle>writeback` were silent no-ops.
         # This step:
-        #   1) HARD-disable the automatic writer: make do_writeback() a no-op and
-        #      zram_wb_fb_work() return immediately, so the stock touch-clock/screen-off
-        #      writer can never submit a backing-device BIO. (A bool gate is not enough:
-        #      the fb notifier queues the worker directly and races the manual path.)
+        #   1) disable the automatic writer (gate zram_wb_fb_work);
         #   2) add upstream idle_store   : `echo all > /sys/block/zram0/idle`
         #   3) add upstream writeback_store: `echo idle|huge > .../writeback`, with REAL
         #      limit enforcement: decrement the existing writeback_limit by one page per
@@ -1103,40 +1067,22 @@ jobs:
         p = "drivers/block/zram/zram_drv.c"
         s = open(p).read()
         # Idempotency: a second run against an already-patched tree must be a no-op.
-        if "static ssize_t writeback_store(" in s and "MANUAL_WRITEBACK stock writer hard-disabled" in s:
+        if "static ssize_t writeback_store(" in s and "zram_auto_wb_disabled" in s:
             print("[zram-wb-port] already ported, skipping")
             sys.exit(0)
-
-        # ---- 1) HARD-disable the built-in automatic writeback (arter97) ----
-        # This tree ships an fb/touch-clock auto writer: zram_wb_fb_work() ->
-        # do_writeback(), which submits backing-device BIOs on its own. On a
-        # f2fs-backed loop file those BIOs fail ("loop: Write error ... sector 8")
-        # and race the manual path. A runtime bool is not enough because the fb
-        # notifier queues the worker directly; make the two functions true no-ops.
-        # The ported writeback_store()/writeback_store BIO path below is self-contained
-        # and never calls do_writeback(), so it keeps working.
-        DISABLE_MARK = "MANUAL_WRITEBACK stock writer hard-disabled"
-
-        def hard_disable_func(sig, body_first_line, marker):
-            """Insert an unconditional `return` as the first statement of sig's body."""
-            if s.count(sig) != 1:
-                die("stock-wb signature count=%d for %s" % (s.count(sig), marker))
-            i = s.index(sig) + len(sig)
-            # tolerate leading whitespace/newline right after '{'
-            j = i
-            while j < len(s) and s[j] in " \t\r\n":
-                j += 1
-            addition = ("\t/* [%s] stock auto writeback disabled; manual WB only */\n"
-                        "\t%s\n" % (marker, body_first_line))
-            return s[:j] + addition + s[j:]
-
-        # do_writeback() returns 0 (success, no work done) before touching any BIO.
-        s = hard_disable_func("static int do_writeback(struct zram *zram)\n{",
-                              "return 0;", DISABLE_MARK)
-        # zram_wb_fb_work() returns before mark_idle()/do_writeback().
-        s = hard_disable_func("static void zram_wb_fb_work(struct work_struct *work)\n{",
-                              "return;", DISABLE_MARK)
-
+        # ---- 1) disable the built-in automatic writeback worker ----
+        A = "\tint ret, id;\n\n\tif (screen_on)\n\t\treturn;\n"
+        if s.count(A) != 1:
+            die("auto-wb worker anchor count=%d" % s.count(A))
+        NEW = ("\tint ret, id;\n\n"
+               "\t/* MANUAL_WRITEBACK: kernel auto writeback off; userspace drives it */\n"
+               "\tif (zram_auto_wb_disabled)\n\t\treturn;\n\n"
+               "\tif (screen_on)\n\t\treturn;\n")
+        s = s.replace(A, NEW, 1)
+        AF = "static void zram_wb_fb_work(struct work_struct *work)\n{"
+        if s.count(AF) != 1:
+            die("zram_wb_fb_work anchor count=%d" % s.count(AF))
+        s = s.replace(AF, "static bool zram_auto_wb_disabled = true;\n" + AF, 1)
         # ---- 2) insert idle_store / writeback_store after the limit nodes ----
         ANC = "static DEVICE_ATTR_RW(writeback_limit_enable);"
         if s.count(ANC) != 1:
@@ -1149,16 +1095,13 @@ jobs:
             struct zram *zram = dev_to_zram(dev);
             unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
             int index;
-
             if (strncmp(buf, "all", 3))
                 return -EINVAL;
-
             down_read(&zram->init_lock);
             if (!init_done(zram)) {
                 up_read(&zram->init_lock);
                 return -EINVAL;
             }
-
             for (index = 0; index < nr_pages; index++) {
                 /* never flag a slot already under writeback (race with writeback_store) */
                 zram_slot_lock(zram, index);
@@ -1167,11 +1110,9 @@ jobs:
                     zram_set_flag(zram, index, ZRAM_IDLE);
                 zram_slot_unlock(zram, index);
             }
-
             up_read(&zram->init_lock);
             return len;
         }
-
         static ssize_t writeback_store(struct device *dev,
                 struct device_attribute *attr, const char *buf, size_t len)
         {
@@ -1184,14 +1125,12 @@ jobs:
             ssize_t ret;
             int mode;
             unsigned long blk_idx = 0;
-
             if (!strncmp(buf, "idle", 4))
                 mode = 1;
             else if (!strncmp(buf, "huge", 4))
                 mode = 2;
             else
                 return -EINVAL;
-
             down_read(&zram->init_lock);
             if (!init_done(zram)) {
                 ret = -EINVAL;
@@ -1206,16 +1145,13 @@ jobs:
                 ret = -ENOMEM;
                 goto release_init_lock;
             }
-
             for (index = 0; index < nr_pages; index++) {
                 struct bio_vec bvec;
-
                 /* REAL quota: stop when this round's writeback_limit is exhausted. */
                 if (writeback_limit_enable && !writeback_limit) {
                     ret = -EIO;
                     break;
                 }
-
                 if (!blk_idx) {
                     blk_idx = alloc_block_bdev(zram);
                     if (!blk_idx) {
@@ -1223,11 +1159,9 @@ jobs:
                         break;
                     }
                 }
-
                 bvec.bv_page = page;
                 bvec.bv_len = PAGE_SIZE;
                 bvec.bv_offset = 0;
-
                 zram_slot_lock(zram, index);
                 if (!zram_allocated(zram, index))
                     goto next;
@@ -1244,7 +1178,6 @@ jobs:
                 zram_set_flag(zram, index, ZRAM_UNDER_WB);
                 zram_set_flag(zram, index, ZRAM_IDLE);
                 zram_slot_unlock(zram, index);
-
                 if (zram_bvec_read(zram, &bvec, index, 0, NULL)) {
                     zram_slot_lock(zram, index);
                     zram_clear_flag(zram, index, ZRAM_UNDER_WB);
@@ -1252,13 +1185,11 @@ jobs:
                     zram_slot_unlock(zram, index);
                     continue;
                 }
-
                 bio_init(&bio, &bio_vec, 1);
                 bio_set_dev(&bio, zram->bdev);
                 bio.bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);
                 bio.bi_opf = REQ_OP_WRITE | REQ_SYNC;
                 bio_add_page(&bio, bvec.bv_page, bvec.bv_len, bvec.bv_offset);
-
                 ret = submit_bio_wait(&bio);
                 if (ret) {
                     zram_slot_lock(zram, index);
@@ -1267,7 +1198,6 @@ jobs:
                     zram_slot_unlock(zram, index);
                     continue;
                 }
-
                 atomic64_inc(&zram->stats.bd_writes);
                 zram_slot_lock(zram, index);
                 if (!zram_allocated(zram, index) ||
@@ -1288,7 +1218,6 @@ jobs:
         next:
                 zram_slot_unlock(zram, index);
             }
-
             if (blk_idx)
                 free_block_bdev(zram, blk_idx);
             ret = len;
@@ -1301,15 +1230,12 @@ jobs:
         static DEVICE_ATTR_WO(writeback);
         """
         s = s.replace(ANC, ANC + FUNCS, 1)
-
         # ---- 3) register the two new attributes ----
         ARR = "\t&dev_attr_writeback_limit_enable.attr,\n"
         if s.count(ARR) != 1:
             die("attr array anchor count=%d" % s.count(ARR))
         s = s.replace(ARR, ARR + "\t&dev_attr_idle.attr,\n\t&dev_attr_writeback.attr,\n", 1)
-
         open(p, "w").write(s)
-
         # ---- verify ----
         v = open(p).read()
         for tok, what in [
@@ -1319,7 +1245,7 @@ jobs:
             ("static DEVICE_ATTR_WO(writeback);", "writeback attr"),
             ("&dev_attr_idle.attr,", "idle in attrs"),
             ("&dev_attr_writeback.attr,", "writeback in attrs"),
-            ("MANUAL_WRITEBACK stock writer hard-disabled", "stock writer disabled"),
+            ("if (zram_auto_wb_disabled)", "auto-wb disabled"),
             ("if (writeback_limit_enable && !writeback_limit)", "limit gate"),
             ("writeback_limit--;", "limit decrement"),
             ("mode == 2 && zram_get_obj_size(zram, index) != PAGE_SIZE", "huge mode"),
@@ -1328,23 +1254,7 @@ jobs:
                 die("missing " + what)
         if v.count("&dev_attr_writeback.attr,") != 1:
             die("writeback attr duplicated")
-        # both stock writer functions must carry the no-op marker exactly once
-        n_dis = v.count("MANUAL_WRITEBACK stock writer hard-disabled")
-        if n_dis != 2:
-            die("stock writer hard-disable marker count=%d, expected 2" % n_dis)
-        # and each no-op must be the first statement of its function body
-        for sig, first in [
-            ("static int do_writeback(struct zram *zram)\n{", "\treturn 0;"),
-            ("static void zram_wb_fb_work(struct work_struct *work)\n{", "\treturn;"),
-        ]:
-            pos = v.find(sig)
-            if pos < 0:
-                die("function lost after patch: " + sig.split("(")[0])
-            body = v[pos + len(sig):]
-            stripped = body.lstrip(" \t\r\n")
-            if not stripped.startswith("/* [MANUAL_WRITEBACK stock writer hard-disabled]"):
-                die("no-op not first in body of " + sig.split("(")[0])
-        print("[zram-wb-port] OK: stock writer HARD-disabled (do_writeback+zram_wb_fb_work no-op); idle/writeback ported; limit enforced")
+        print("[zram-wb-port] OK: idle/writeback nodes ported; writeback_limit enforced; auto WB disabled")
         PY
     # ===== 3. swappiness =====
     - name: Allow vm.swappiness up to 200
@@ -1899,11 +1809,9 @@ jobs:
         import subprocess
         import sys
         import textwrap
-
         MARK = "workflow-wlanabi"
         def die(msg):
             sys.exit("[wlanabi] FAIL: " + msg)
-
         # 1) Force the full refcount API. arm64 selects ARCH_HAS_REFCOUNT_FULL, which
         #    hides CONFIG_REFCOUNT_FULL from Kconfig; olddefconfig then drops it and
         #    lib/refcount.c compiles out the EXPORT_SYMBOL(refcount_inc/dec/...) block.
@@ -1923,7 +1831,6 @@ jobs:
                 die("%s: expected exactly one '%s', found %d" % (path, needle, n))
             open(path, "w", newline="").write(text.replace(needle, forced, 1))
             print("[wlanabi] " + path + ": forced full refcount API")
-
         # 2) Out-of-line exports for helpers that are static inline in 4.14 headers.
         #    Rename the static inline bodies to private names while the headers are
         #    included, then define public wrappers that forward to them. Signatures are
@@ -1948,37 +1855,30 @@ jobs:
         #undef __usecs_to_jiffies
         #undef __msecs_to_jiffies
         #undef jiffies_to_msecs
-
         unsigned int jiffies_to_msecs(const unsigned long j)
         { return __wlanabi_jiffies_to_msecs(j); }
         EXPORT_SYMBOL(jiffies_to_msecs);
-
         unsigned long __msecs_to_jiffies(const unsigned int m)
         { return __wlanabi_msecs_to_jiffies(m); }
         EXPORT_SYMBOL(__msecs_to_jiffies);
-
         unsigned long __usecs_to_jiffies(const unsigned int u)
         { return __wlanabi_usecs_to_jiffies(u); }
         EXPORT_SYMBOL(__usecs_to_jiffies);
-
         struct timespec ns_to_timespec(const s64 nsec)
         { return __wlanabi_ns_to_timespec(nsec); }
         EXPORT_SYMBOL(ns_to_timespec);
-
         void set_normalized_timespec(struct timespec *ts, time_t sec, s64 nsec)
         { __wlanabi_set_normalized_timespec(ts, sec, nsec); }
         EXPORT_SYMBOL(set_normalized_timespec);
         """)
         open("kernel/wifi_abi_export.c", "w", newline="").write(abi_c)
         print("[wlanabi] wrote kernel/wifi_abi_export.c")
-
         mk = "kernel/Makefile"
         s = open(mk, "r", newline="").read()
         if "wifi_abi_export.o" not in s:
             open(mk, "w", newline="").write(
                 s.rstrip("\n") + "\n\n# " + MARK + "\nobj-y += wifi_abi_export.o\n")
         print("[wlanabi] kernel/Makefile: obj-y += wifi_abi_export.o")
-
         # 3) cnss_set_fw_version is a Qualcomm CNSS driver function. If this tree
         #    defines it, add the missing EXPORT_SYMBOL at end of file (the definition
         #    is already in scope there). If not, it must come from a vendor ko and
@@ -2011,7 +1911,6 @@ jobs:
             # no-op export. Verified from the ko's single R_AARCH64_CALL26 site: two
             # 32-bit version words are passed in W0/W1 and the return value is unused.
             stub = textwrap.dedent("""\
-
             /* [workflow-wlanabi] cnss_set_fw_version: OOS10 vendor qca_cld3_wlan.ko
              * imports this, but this tree ships no CNSS driver defining it. No-op
              * export - the ko only reports its firmware version through it. */
@@ -2024,394 +1923,6 @@ jobs:
                 fh.write(stub)
             print("[wlanabi] added cnss_set_fw_version no-op stub to "
                   "kernel/wifi_abi_export.c")
-        PY
-    # ===== Battery: make voltage_max writable (runtime-controlled charge voltage) =====
-    - name: Make battery/main voltage_max writable
-      if: env.BATT_VMAX_WRITABLE == '1'
-      run: |
-        set -eu
-        python - <<'PY'
-        import re, sys
-        MARK = "workflow-vmax"
-        p = "drivers/power/supply/qcom/qpnp-smb5.c"
-        s = open(p, encoding="utf-8", errors="replace").read()
-
-        # Both "main" and "battery" psy live in qpnp-smb5.c on SM8150/OOS10.
-        # Their .set_property callbacks already handle POWER_SUPPLY_PROP_VOLTAGE_MAX
-        # and write the real hardware float voltage:
-        #   main    -> smblib_set_charge_param(chg, &chg->param.fv, val->intval)
-        #   battery -> vote(chg->fv_votable, BATT_PROFILE_VOTER, true, val->intval)
-        # The nodes are read-only only because *_prop_is_writeable() omits the
-        # property. Add a single case to each walker so a Magisk module can write
-        # any float voltage at runtime. No voltage value is hardcoded here.
-        funcs = ["smb5_usb_main_prop_is_writeable", "smb5_batt_prop_is_writeable"]
-        for fn in funcs:
-            # Locate the function body, bounded by its own closing brace.
-            m = re.search(r"static\s+int\s+" + re.escape(fn) +
-                          r"\s*\([^)]*\)\s*\{", s)
-            if not m:
-                sys.exit("[vmax] FAIL: " + fn + " not found in " + p)
-            i = m.start()
-            depth = 0
-            j = m.end() - 1
-            while j < len(s):
-                if s[j] == "{":
-                    depth += 1
-                elif s[j] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                j += 1
-            body = s[i:j + 1]
-            if "POWER_SUPPLY_PROP_VOLTAGE_MAX" in body:
-                print("[vmax] " + fn + ": VOLTAGE_MAX already writeable, skip")
-                continue
-            # Insert the case right after the opening brace of the switch.
-            # Both functions switch on psp; anchor on "switch (psp) {".
-            nb, n = re.subn(
-                r"(switch\s*\(\s*psp\s*\)\s*\{)",
-                r"\1\n\tcase POWER_SUPPLY_PROP_VOLTAGE_MAX:\n\t\treturn 1;",
-                body, count=1)
-            if n != 1:
-                sys.exit("[vmax] FAIL: no 'switch (psp)' in " + fn)
-            s = s[:i] + nb + s[j + 1:]
-            print("[vmax] " + fn + ": added VOLTAGE_MAX writeable case")
-
-        if "/* " + MARK + " */" not in s:
-            s = "/* " + MARK + " : voltage_max writeable for runtime module control */\n" + s
-        open(p, "w", encoding="utf-8", newline="").write(s)
-
-        # Strict self-check: both functions must now list VOLTAGE_MAX as writeable.
-        s2 = open(p, encoding="utf-8", errors="replace").read()
-        missing = [f for f in funcs if not re.search(
-            r"static\s+int\s+" + re.escape(f) + r"\s*\([^)]*\)\s*\{.*?POWER_SUPPLY_PROP_VOLTAGE_MAX.*?\}",
-            s2, re.S)]
-        if missing:
-            sys.exit("[vmax] FAIL self-check: not writeable: " + ", ".join(missing))
-        print("[vmax] OK: main + battery voltage_max are writeable")
-        PY
-    # ===== Battery: default charge voltage at boot (no module needed) =====
-    - name: Set default charge voltage to ${{ env.BATT_VMAX_DEFAULT_UV }} uV
-      if: env.BATT_VMAX_DEFAULT_UV != '0' && env.BATT_VMAX_DEFAULT_UV != ''
-      env:
-        VMAX_UV: "${{ env.BATT_VMAX_DEFAULT_UV }}"
-      run: |
-        set -eu
-        python - <<'PY'
-        import os, sys, re
-        uv = os.environ["VMAX_UV"].strip()
-        if not uv.isdigit() or not (3500000 <= int(uv) <= 4600000):
-            sys.exit("[vmax-default] FAIL: invalid VMAX_UV: " + uv)
-        p = "drivers/power/supply/qcom/qpnp-smb5.c"
-        s = open(p, encoding="utf-8", errors="replace").read()
-        MARK = "workflow-vmax-default"
-
-        # Idempotency: skip if already applied.
-        if MARK in s:
-            print("[vmax-default] already applied, skip")
-            sys.exit(0)
-
-        # 1) Hardware float voltage written during smb5 initialization.
-        #    Stock: smblib_set_charge_param(chg, &chg->param.fv,
-        #                chg->vbatmax[BATT_TEMP_NORMAL] * 1000);   (4430000)
-        t1 = ("smblib_set_charge_param(chg, &chg->param.fv,\n"
-              "\t\t\tchg->vbatmax[BATT_TEMP_NORMAL] * 1000);")
-        if s.count(t1) != 1:
-            sys.exit("[vmax-default] FAIL: fv init anchor count=%d" % s.count(t1))
-        n1 = ("smblib_set_charge_param(chg, &chg->param.fv,\n"
-              "\t\t\t%s); /* %s */" % (uv, MARK))
-        s = s.replace(t1, n1, 1)
-
-        # 2) The boot-time BATT_PROFILE_VOTER vote must use the same value,
-        #    otherwise it pulls fv_votable back to the DT default (4.43V).
-        t2 = ("vote(chg->fv_votable,\n"
-              "\t\tBATT_PROFILE_VOTER, chg->batt_profile_fv_uv > 0,\n"
-              "\t\tchg->batt_profile_fv_uv);")
-        if s.count(t2) != 1:
-            sys.exit("[vmax-default] FAIL: fv vote anchor count=%d" % s.count(t2))
-        n2 = ("chg->batt_profile_fv_uv = %s; /* %s */\n" % (uv, MARK) + t2)
-        s = s.replace(t2, n2, 1)
-
-        # 3) Also override the value if it was read from DT/hardware earlier, so the
-        #    vote above always sees 4.52V regardless of which path populated it.
-        t3 = ("\tpr_info(\"vbat_max=%d, ibat_max=%d, iusb_max=%d\\n\",\n"
-              "\t\tchg->batt_profile_fv_uv,")
-        if s.count(t3) != 1:
-            sys.exit("[vmax-default] FAIL: fv log anchor count=%d" % s.count(t3))
-        n3 = ("\tchg->batt_profile_fv_uv = %s; /* %s */\n" % (uv, MARK) + t3)
-        s = s.replace(t3, n3, 1)
-
-        open(p, "w", encoding="utf-8", newline="").write(s)
-
-        # Strict self-check.
-        v = open(p, encoding="utf-8", errors="replace").read()
-        if v.count("/* " + MARK + " */") != 3:
-            sys.exit("[vmax-default] FAIL self-check: markers=%d" % v.count("/* " + MARK + " */"))
-        if uv + ");" not in v or ("chg->batt_profile_fv_uv = " + uv) not in v:
-            sys.exit("[vmax-default] FAIL self-check: value not applied")
-        print("[vmax-default] OK: boot charge voltage = %s uV (%s V)" % (uv, str(int(uv) / 1000000.0)))
-        PY
-    # ===== Battery: unlock reported capacity to BATT_CAPACITY_MAH =====
-    - name: Unlock battery capacity to ${{ env.BATT_CAPACITY_MAH }} mAh
-      if: env.BATT_CAPACITY_MAH != '0' && env.BATT_CAPACITY_MAH != ''
-      env:
-        CAP_MAH: "${{ env.BATT_CAPACITY_MAH }}"
-      run: |
-        set -eu
-        python - <<'PY'
-        import os, re, sys
-        MARK = "workflow-battcap"
-        cap_mah = int(os.environ["CAP_MAH"])
-        if cap_mah <= 0:
-            print("[battcap] CAP_MAH<=0, nothing to do")
-            sys.exit(0)
-        cap_uah = cap_mah * 1000
-        p = "drivers/power/supply/qcom/qpnp-fg-gen4.c"
-        s = open(p, encoding="utf-8", errors="replace").read()
-
-        # fg-gen4 has no fixed mAh constant. It reads nominal capacity from SRAM
-        # NOM_CAP_WORD (buf*1000 uAh) and learned/actual capacity from ACT_BATT_CAP,
-        # then every displayed mAh is cc_soc*cap_uah/CC_SOC_30BIT. Override BOTH
-        # sources at their read functions so charge_now / charge_full / charge_counter
-        # all report the new cell. Do NOT touch vendor dtbo (OCV profile untouched).
-        #
-        # Helper: locate a C function by name (brace-matched) and return (start,end).
-        def span(src, sig_regex):
-            m = re.search(sig_regex, src)
-            if not m:
-                return None
-            j = m.end() - 1  # at '{'
-            depth = 0
-            while j < len(src):
-                if src[j] == "{":
-                    depth += 1
-                elif src[j] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return (m.start(), j + 1)
-                j += 1
-            return None
-
-        done = []
-
-        # 1) nominal capacity read -> force cap_uah right before return 0 in the getter.
-        sp = span(s, r"static\s+int\s+fg_gen4_get_nominal_capacity\s*\([^)]*\)\s*\{")
-        if not sp:
-            sys.exit("[battcap] FAIL: fg_gen4_get_nominal_capacity not found")
-        body = s[sp[0]:sp[1]]
-        if MARK not in body:
-            # Inject after the SRAM->uAh assignment line, before fg_dbg/return.
-            nb, n = re.subn(
-                r"(\*nom_cap_uah\s*=\s*\([^;]*\)\s*\*\s*1000\s*;)",
-                r"\1\n\t/* " + MARK + " */\n\t*nom_cap_uah = " + str(cap_uah) + "LL;",
-                body, count=1)
-            if n != 1:
-                sys.exit("[battcap] FAIL: nominal cap assignment anchor not found")
-            s = s[:sp[0]] + nb + s[sp[1]:]
-        done.append("nominal")
-
-        # 2) learned (actual) capacity read -> force cap_uah before return.
-        sp = span(s, r"static\s+int\s+fg_gen4_get_learned_capacity\s*\([^;]*?\)\s*\{")
-        if not sp:
-            sys.exit("[battcap] FAIL: fg_gen4_get_learned_capacity not found")
-        body = s[sp[0]:sp[1]]
-        if MARK not in body:
-            # Two assignment branches (nvmem / sram). Override at the tail instead,
-            # right before the final "return 0;".
-            k = body.rfind("return 0;")
-            if k < 0:
-                sys.exit("[battcap] FAIL: no return 0 in learned getter")
-            inject = ("\t/* " + MARK + " */\n\t*learned_cap_uah = " +
-                      str(cap_uah) + "LL;\n\t")
-            body = body[:k] + inject + body[k:]
-            s = s[:sp[0]] + body + s[sp[1]:]
-        done.append("learned")
-
-        # 3) profile-load writes nominal into ACT_BATT_CAP at boot via
-        #    store_learned_capacity(nom_cap_uah). Override that argument too so a
-        #    later re-read cannot reset the learned capacity to 3800.
-        sp = span(s, r"static\s+int\s+fg_gen4_store_learned_capacity\s*\([^;]*?\)\s*\{")
-        if sp:
-            body = s[sp[0]:sp[1]]
-            if MARK not in body:
-                # Force the value being stored, right after cc_mah is computed.
-                nb, n = re.subn(
-                    r"(cc_mah\s*=\s*div64_s64\s*\([^;]*\)\s*;)",
-                    r"\1\n\t/* " + MARK + " */\n\tcc_mah = " + str(cap_mah) + ";",
-                    body, count=1)
-                if n == 1:
-                    s = s[:sp[0]] + nb + s[sp[1]:]
-                    done.append("store")
-                else:
-                    print("[battcap] NOTE: store_learned_capacity anchor not matched (non-fatal)")
-            else:
-                done.append("store")
-
-        # 4) Battery type string reported to userspace (DT profile name, e.g.
-        #    "OP_3800mAh") -> reflect the new capacity so the UI shows 5000mAh.
-        new_type = "OP_" + str(cap_mah) + "mAh"
-        t4 = ("\tcase POWER_SUPPLY_PROP_BATTERY_TYPE:\n"
-              "\t\tpval->strval = fg_get_battery_type(fg);\n"
-              "\t\tbreak;")
-        if new_type in s:
-            done.append("batt_type")  # already applied
-        elif s.count(t4) == 1:
-            n4 = ("\tcase POWER_SUPPLY_PROP_BATTERY_TYPE:\n"
-                  "\t\tpval->strval = \"" + new_type + "\"; /* " + MARK + " */\n"
-                  "\t\tbreak;")
-            s = s.replace(t4, n4, 1)
-            done.append("batt_type")
-        else:
-            print("[battcap] NOTE: BATTERY_TYPE anchor not matched (non-fatal)")
-
-        open(p, "w", encoding="utf-8", newline="").write(s)
-
-        # 5) The capacity actually shown to userspace comes from the external
-        #    BQ27541 fuel gauge, NOT fg-gen4: on this device fg-gen4's CHARGE_FULL
-        #    branch prefers external_fg->get_batt_full_chg_capacity(), which reads
-        #    the BQ27541 FCC register (4009 mAh on stock). Override that function's
-        #    return so battery/bms charge_full and the UI report CAP_MAH.
-        pb = "drivers/power/supply/qcom/bq27541_fuelgauger.c"
-        if os.path.isfile(pb):
-            sb = open(pb, encoding="utf-8", errors="replace").read()
-            bq_anchor = ("\tdi->cap_pre = cap;\n"
-                         "\treturn cap;\n}")
-            if ("/* " + MARK + "-bq */") in sb:
-                done.append("bq27541_fcc")  # already applied
-            elif sb.count(bq_anchor) == 1:
-                bq_new = ("\tdi->cap_pre = cap;\n"
-                          "\tcap = " + str(cap_mah) + "; /* " + MARK + "-bq */\n"
-                          "\treturn cap;\n}")
-                sb = sb.replace(bq_anchor, bq_new, 1)
-                open(pb, "w", encoding="utf-8", newline="").write(sb)
-                done.append("bq27541_fcc")
-            else:
-                print("[battcap] NOTE: bq27541 FCC anchor not matched (non-fatal)")
-        else:
-            print("[battcap] NOTE: bq27541_fuelgauger.c not found (non-fatal)")
-
-        # Strict self-check: both getter functions must contain the marker.
-        s2 = open(p, encoding="utf-8", errors="replace").read()
-        bad = []
-        for name in ("fg_gen4_get_nominal_capacity", "fg_gen4_get_learned_capacity"):
-            sp = span(s2, r"static\s+int\s+" + name + r"\s*\([^;]*?\)\s*\{")
-            if not sp or MARK not in s2[sp[0]:sp[1]]:
-                bad.append(name)
-        if bad:
-            sys.exit("[battcap] FAIL self-check: " + ", ".join(bad))
-        print("[battcap] OK: reported capacity -> " + str(cap_mah) +
-              " mAh (overridden: " + ",".join(done) + ")")
-        PY
-    # ===== Battery: make charge_full / charge_full_design module-writable =====
-    - name: Make charge_full writable
-      run: |
-        set -eu
-        python - <<'PY'
-        import sys
-        MARK = "workflow-cap-rw"
-        p = "drivers/power/supply/power_supply_sysfs.c"
-        s = open(p, encoding="utf-8", errors="replace").read()
-        if MARK in s:
-            print("[cap-rw] already patched, skip")
-            sys.exit(0)
-
-        def die(msg):
-            sys.exit("[cap-rw] FAIL: " + msg)
-
-        def insert_after_in_func(src, sig, needle, addition, label):
-            # Locate the function by signature, then the inner anchor INSIDE it.
-            # This avoids brittle multi-line anchors (real tree has blank lines and
-            # extra property_is_writeable logic in the loop body).
-            i = src.find(sig)
-            if i < 0:
-                die("func anchor not found: " + label)
-            k = src.find(needle, i)
-            if k < 0:
-                die("inner anchor not found: " + label)
-            k += len(needle)
-            return src[:k] + addition + src[k:]
-
-        # The vendor charger/fg drivers have NO .set_property for CHARGE_FULL, so a
-        # plain sysfs echo returns -EINVAL. Implement a per-psy software override in
-        # the power_supply core: store() captures the value, show() returns it first.
-        # Only battery/main psy are affected. Unit is uAh (1 mAh = 1000), matching
-        # the standard charge_full sysfs ABI, so a Magisk module can do:
-        #   echo 5000000 > /sys/class/power_supply/battery/charge_full
-        # and read the same value back. No capacity value is hardcoded here.
-        helper_lines = [
-            "",
-            "/* [workflow-cap-rw] per-psy override for charge_full, set by Magisk module */",
-            "struct wf_cap_ov {",
-            "    struct power_supply *psy;",
-            "    long full_uah;",
-            "    struct list_head list;",
-            "};",
-            "static LIST_HEAD(wf_cap_ov_list);",
-            "static DEFINE_MUTEX(wf_cap_ov_lock);",
-            "static struct wf_cap_ov *wf_cap_ov_get(struct power_supply *psy, int create)",
-            "{",
-            "    struct wf_cap_ov *e;",
-            "    mutex_lock(&wf_cap_ov_lock);",
-            "    list_for_each_entry(e, &wf_cap_ov_list, list)",
-            "        if (e->psy == psy) { mutex_unlock(&wf_cap_ov_lock); return e; }",
-            "    mutex_unlock(&wf_cap_ov_lock);",
-            "    if (!create) return NULL;",
-            "    e = kzalloc(sizeof(*e), GFP_KERNEL);",
-            "    if (!e) return NULL;",
-            "    e->psy = psy;",
-            "    e->full_uah = -1;",
-            "    mutex_lock(&wf_cap_ov_lock);",
-            "    list_add(&e->list, &wf_cap_ov_list);",
-            "    mutex_unlock(&wf_cap_ov_lock);",
-            "    return e;",
-            "}",
-            "",
-        ]
-        helper = "\n".join(helper_lines)
-        inc = '#include "power_supply.h"'
-        if inc not in s:
-            die("include anchor not found")
-        add = "\n#include <linux/slab.h>\n#include <linux/list.h>\n#include <linux/mutex.h>\n#include <linux/string.h>\n" + helper
-        s = s.replace(inc, inc + add, 1)
-
-        # 1) is_visible: force charge_full writable for battery/main psy.
-        #    Anchor on the function signature + the POWER_SUPPLY_PROP_TYPE early return,
-        #    which is stable even though the for-loop body has blank lines and extra
-        #    property_is_writeable logic.
-        guard = "\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    attrno == POWER_SUPPLY_PROP_CHARGE_FULL)\n\t\tmode |= S_IWUSR;\n"
-        s = insert_after_in_func(s,
-                "static umode_t power_supply_attr_is_visible(",
-                "\tif (attrno == POWER_SUPPLY_PROP_TYPE)\n\t\treturn mode;\n",
-                guard, "is_visible")
-
-        # 2) show(): return override first for charge_full on battery/main.
-        show = "\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    off == POWER_SUPPLY_PROP_CHARGE_FULL) {\n\t\tstruct wf_cap_ov *e = wf_cap_ov_get(psy, 0);\n\t\tif (e && e->full_uah >= 0)\n\t\t\treturn sprintf(buf, \"%d\\n\", e->full_uah);\n\t}\n"
-        s = insert_after_in_func(s,
-                "static ssize_t power_supply_show_property(",
-                "\tunion power_supply_propval value;\n",
-                show, "show")
-
-        # 3) store(): capture writes to charge_full on battery/main.
-        store = "\n\t/* [workflow-cap-rw] */\n\tif (psy->desc->name &&\n\t    (!strcmp(psy->desc->name, \"battery\") || !strcmp(psy->desc->name, \"main\")) &&\n\t    off == POWER_SUPPLY_PROP_CHARGE_FULL) {\n\t\tlong cap;\n\t\tif (kstrtol(buf, 10, &cap) == 0) {\n\t\t\tstruct wf_cap_ov *e = wf_cap_ov_get(psy, 1);\n\t\t\tif (e) e->full_uah = cap;\n\t\t\treturn count;\n\t\t}\n\t}\n"
-        s = insert_after_in_func(s,
-                "static ssize_t power_supply_store_property(",
-                "\tunion power_supply_propval value;\n",
-                store, "store")
-
-        open(p, "w", encoding="utf-8", newline="").write(s)
-
-        # Self-check: all three hooks landed.
-        s2 = open(p, encoding="utf-8", errors="replace").read()
-        need = [
-            ("wf_cap_ov_list", "override table"),
-            ("mode |= S_IWUSR", "is_visible hook"),
-            ("wf_cap_ov_get(psy, 0)", "show hook"),
-            ("e->full_uah = cap", "store hook"),
-        ]
-        bad = [what for tok, what in need if tok not in s2]
-        if bad:
-            die("self-check: " + ", ".join(bad))
-        print("[cap-rw] OK: charge_full is module-writable (uAh)")
         PY
     - name: Configure kernel
       run: |
@@ -2571,14 +2082,12 @@ jobs:
         enabled = sys.argv[1].strip() == "1"
         p = "include/linux/vermagic.h"
         s = open(p).read()
-
         OLD = "#else\n#define MODULE_VERMAGIC_MODVERSIONS \"\"\n#endif"
         NEW = "#else\n#define MODULE_VERMAGIC_MODVERSIONS \"modversions \"\n#endif"
         VENDOR_VER = "4.14.117-perf+"
         PIN = '"%s" " "' % VENDOR_VER            # literal that replaces: UTS_RELEASE " "
         # tolerate "UTS_RELEASE \" \"", "UTS_RELEASE\" \"", tabs, etc.
         ver_pat = re.compile(r'UTS_RELEASE[ \t]*" "')
-
         # --- (b) version token ---
         if enabled:
             if ver_pat.search(s):
@@ -2601,7 +2110,6 @@ jobs:
                 print("[wifi-vermagic] version already stock")
             else:
                 sys.exit("[wifi-vermagic] FAIL: unexpected version state")
-
         # --- (a) modversions flag ---
         if enabled:
             if NEW in s:
@@ -2619,7 +2127,6 @@ jobs:
                 print("[wifi-vermagic] reverted modversions flag")
             else:
                 sys.exit("[wifi-vermagic] FAIL: unexpected modversions state")
-
         open(p, "w").write(s)
         s = open(p).read()
         stamped = NEW in s
@@ -2973,14 +2480,11 @@ jobs:
                  }
                  END { if (!total) print "  none" }'
         rm -f out/kallsyms-input.txt
-
         # ---- target layout: tools/ META-INF/ Image.gz [dtb] props LICENSE anykernel.sh ----
-
         # 1) gzip kernel image: GZIP=y in the defconfig makes plain `make` produce Image.gz
         #    (CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE is off), so the dtb stays a separate file.
         test -s out/arch/arm64/boot/Image.gz
         cp out/arch/arm64/boot/Image.gz AnyKernel3/
-
         # 2) dtb: A/B switch. With CONFIG_BUILD_ARM64_DT_OVERLAY=y the four OP7 variants
         #    share the base dtb sm8150-v2.dtb; per-board differences come from dtbo overlays.
         #    FLASH_DTB=0 (default): leave AnyKernel3 with no `dtb`, so flash_boot repacks the
@@ -3000,7 +2504,6 @@ jobs:
         else
           echo "dtb: FLASH_DTB=0 - not replacing the boot dt; AK3 keeps the ROM's dt segment"
         fi
-
         # 3) props: metadata generated from this build (AK3 does not read it; it is informational)
         REL="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)"
         if [ "$REKERNEL" = "1" ]; then
@@ -3032,7 +2535,6 @@ jobs:
           # R71 dual-slot reflash reads block= from props via eval after `unset block`.
           printf 'block=/dev/block/bootdevice/by-name/boot\n'
         } > AnyKernel3/props
-
         # 4) f2fs /data boot fix - faithful reproduction of arter97 R71's on-boot
         #    detection. The real script was extracted from R71's Image.gz: it is NOT a
         #    file in the AK3 ramdisk, it is a shell script compiled into the kernel and
@@ -3144,7 +2646,6 @@ jobs:
         fi
         BRAIN_EOF
           chmod 0755 AnyKernel3/ramdisk/disable_brain.sh
-
           cat > AnyKernel3/patch/brain_init.rc <<'BRAIN_RC_EOF'
         # brain-tweak
         on property:sys.boot_completed=1
@@ -3154,7 +2655,6 @@ jobs:
         else
           echo "brain-tweak: DISABLE_BRAIN=0 - leaving brain service alone"
         fi
-
         # 4c) Runtime governor override removed: the ramdisk set_governor.sh was
         #     not effective on this ROM, so no governor script is injected any more.
         #     DEFAULT_GOVERNOR only selects the compile-time default now.
@@ -3174,7 +2674,6 @@ jobs:
         # the ramdisk init.rc injection + enable_zram.sh are dropped.
         ZRAM_BOOT=0
         echo "zram-enable: boot-time enable script removed (kernel zram support kept)"
-
         # 5) anykernel.sh: Image.gz is the kernel; `dtb` is the dt segment when present.
         #    To inject files from AnyKernel3/ramdisk/ we must unpack AND repack the ramdisk,
         #    i.e. dump_boot + write_boot (split_boot + flash_boot skip the ramdisk entirely).
