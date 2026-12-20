@@ -201,11 +201,17 @@ jobs:
       #   newer-backport compression code from data.c/compress.c into a 4.14 f2fs.h/super.c;
       #   it is NOT needed to mount /data and is the only f2fs difference from arter97's kernel.
       F2FS_COMPRESSION: "0"
-      # Confirmed by device testing: the boot hang ("卡 rev") is caused by F2FS,
-      # NOT by Re-Kernel or zram dedup. Both are therefore enabled by default again.
-      # "0": do not integrate Re-Kernel (kept only as an A/B toggle).
+      # === A/B TEST BUILD (2026-12-20) ======================================
+      # REKERNEL temporarily OFF to test whether the intermittent Magisk
+      # "reboot to recovery" black screen / Qualcomm crashdump is caused by
+      # Re-Kernel's netfilter hooks racing the shutdown path. EVERYTHING ELSE
+      # (manual writeback, battery 4.52V/5000mAh, WiFi ABI fix, zstd dev,
+      # dual-slot flash, f2fs) is UNCHANGED. If this build reboots to recovery
+      # cleanly every time, Re-Kernel is the culprit - decide later whether to
+      # drop it or fix its hooks. Restore to "1" to re-enable.
+      # "0": do not integrate Re-Kernel (A/B toggle, current test build).
       # "1" (default): integrate Re-Kernel (network reporting) as before.
-      REKERNEL: "1"
+      REKERNEL: "0"
       # "0": do not enable zram crc32c dedup (kept only as an A/B toggle).
       # "1" (default): enable CONFIG_ZRAM_DEDUP=y as before.
       ZRAM_DEDUP: "1"
@@ -246,6 +252,11 @@ jobs:
       # is fully controlled by the module at runtime.
       # "1" (default): make voltage_max writable; "0": leave as stock (read-only).
       BATT_VMAX_WRITABLE: "1"
+      # Battery: default charge float voltage in microvolts applied at boot by the
+      # kernel itself (no module needed). 4520000 = 4.52V high-voltage single cell.
+      # The Magisk module can still override this at runtime by writing voltage_max.
+      # "0": keep the stock default (do not change the kernel value).
+      BATT_VMAX_DEFAULT_UV: "4520000"
       # Battery capacity unlock: report BATT_CAPACITY_MAH mAh (e.g. 5000) instead of
       # the cell's nominal capacity. The fuel gauge (qpnp-fg-gen4) does not have a
       # hardcoded 3800 constant: it reads nominal capacity from SRAM NOM_CAP_WORD
@@ -2079,6 +2090,67 @@ jobs:
             sys.exit("[vmax] FAIL self-check: not writeable: " + ", ".join(missing))
         print("[vmax] OK: main + battery voltage_max are writeable")
         PY
+    # ===== Battery: default charge voltage at boot (no module needed) =====
+    - name: Set default charge voltage to ${{ env.BATT_VMAX_DEFAULT_UV }} uV
+      if: env.BATT_VMAX_DEFAULT_UV != '0' && env.BATT_VMAX_DEFAULT_UV != ''
+      env:
+        VMAX_UV: "${{ env.BATT_VMAX_DEFAULT_UV }}"
+      run: |
+        set -eu
+        python - <<'PY'
+        import os, sys, re
+        uv = os.environ["VMAX_UV"].strip()
+        if not uv.isdigit() or not (3500000 <= int(uv) <= 4600000):
+            sys.exit("[vmax-default] FAIL: invalid VMAX_UV: " + uv)
+        p = "drivers/power/supply/qcom/qpnp-smb5.c"
+        s = open(p, encoding="utf-8", errors="replace").read()
+        MARK = "workflow-vmax-default"
+
+        # Idempotency: skip if already applied.
+        if MARK in s:
+            print("[vmax-default] already applied, skip")
+            sys.exit(0)
+
+        # 1) Hardware float voltage written during smb5 initialization.
+        #    Stock: smblib_set_charge_param(chg, &chg->param.fv,
+        #                chg->vbatmax[BATT_TEMP_NORMAL] * 1000);   (4430000)
+        t1 = ("smblib_set_charge_param(chg, &chg->param.fv,\n"
+              "\t\t\tchg->vbatmax[BATT_TEMP_NORMAL] * 1000);")
+        if s.count(t1) != 1:
+            sys.exit("[vmax-default] FAIL: fv init anchor count=%d" % s.count(t1))
+        n1 = ("smblib_set_charge_param(chg, &chg->param.fv,\n"
+              "\t\t\t%s); /* %s */" % (uv, MARK))
+        s = s.replace(t1, n1, 1)
+
+        # 2) The boot-time BATT_PROFILE_VOTER vote must use the same value,
+        #    otherwise it pulls fv_votable back to the DT default (4.43V).
+        t2 = ("vote(chg->fv_votable,\n"
+              "\t\tBATT_PROFILE_VOTER, chg->batt_profile_fv_uv > 0,\n"
+              "\t\tchg->batt_profile_fv_uv);")
+        if s.count(t2) != 1:
+            sys.exit("[vmax-default] FAIL: fv vote anchor count=%d" % s.count(t2))
+        n2 = ("chg->batt_profile_fv_uv = %s; /* %s */\n" % (uv, MARK) + t2)
+        s = s.replace(t2, n2, 1)
+
+        # 3) Also override the value if it was read from DT/hardware earlier, so the
+        #    vote above always sees 4.52V regardless of which path populated it.
+        t3 = ("\tpr_info(\"vbat_max=%d, ibat_max=%d, iusb_max=%d\\n\",\n"
+              "\t\tchg->batt_profile_fv_uv,")
+        if s.count(t3) != 1:
+            sys.exit("[vmax-default] FAIL: fv log anchor count=%d" % s.count(t3))
+        n3 = ("\tchg->batt_profile_fv_uv = %s; /* %s */\n" % (uv, MARK) + t3)
+        s = s.replace(t3, n3, 1)
+
+        open(p, "w", encoding="utf-8", newline="").write(s)
+
+        # Strict self-check.
+        v = open(p, encoding="utf-8", errors="replace").read()
+        if v.count("/* " + MARK + " */") != 3:
+            sys.exit("[vmax-default] FAIL self-check: markers=%d" % v.count("/* " + MARK + " */"))
+        if uv + ");" not in v or ("chg->batt_profile_fv_uv = " + uv) not in v:
+            sys.exit("[vmax-default] FAIL self-check: value not applied")
+        print("[vmax-default] OK: boot charge voltage = %s uV (%s V)" % (uv, str(int(uv) / 1000000.0)))
+        PY
     # ===== Battery: unlock reported capacity to BATT_CAPACITY_MAH =====
     - name: Unlock battery capacity to ${{ env.BATT_CAPACITY_MAH }} mAh
       if: env.BATT_CAPACITY_MAH != '0' && env.BATT_CAPACITY_MAH != ''
@@ -2175,7 +2247,48 @@ jobs:
             else:
                 done.append("store")
 
+        # 4) Battery type string reported to userspace (DT profile name, e.g.
+        #    "OP_3800mAh") -> reflect the new capacity so the UI shows 5000mAh.
+        new_type = "OP_" + str(cap_mah) + "mAh"
+        t4 = ("\tcase POWER_SUPPLY_PROP_BATTERY_TYPE:\n"
+              "\t\tpval->strval = fg_get_battery_type(fg);\n"
+              "\t\tbreak;")
+        if new_type in s:
+            done.append("batt_type")  # already applied
+        elif s.count(t4) == 1:
+            n4 = ("\tcase POWER_SUPPLY_PROP_BATTERY_TYPE:\n"
+                  "\t\tpval->strval = \"" + new_type + "\"; /* " + MARK + " */\n"
+                  "\t\tbreak;")
+            s = s.replace(t4, n4, 1)
+            done.append("batt_type")
+        else:
+            print("[battcap] NOTE: BATTERY_TYPE anchor not matched (non-fatal)")
+
         open(p, "w", encoding="utf-8", newline="").write(s)
+
+        # 5) The capacity actually shown to userspace comes from the external
+        #    BQ27541 fuel gauge, NOT fg-gen4: on this device fg-gen4's CHARGE_FULL
+        #    branch prefers external_fg->get_batt_full_chg_capacity(), which reads
+        #    the BQ27541 FCC register (4009 mAh on stock). Override that function's
+        #    return so battery/bms charge_full and the UI report CAP_MAH.
+        pb = "drivers/power/supply/qcom/bq27541_fuelgauger.c"
+        if os.path.isfile(pb):
+            sb = open(pb, encoding="utf-8", errors="replace").read()
+            bq_anchor = ("\tdi->cap_pre = cap;\n"
+                         "\treturn cap;\n}")
+            if ("/* " + MARK + "-bq */") in sb:
+                done.append("bq27541_fcc")  # already applied
+            elif sb.count(bq_anchor) == 1:
+                bq_new = ("\tdi->cap_pre = cap;\n"
+                          "\tcap = " + str(cap_mah) + "; /* " + MARK + "-bq */\n"
+                          "\treturn cap;\n}")
+                sb = sb.replace(bq_anchor, bq_new, 1)
+                open(pb, "w", encoding="utf-8", newline="").write(sb)
+                done.append("bq27541_fcc")
+            else:
+                print("[battcap] NOTE: bq27541 FCC anchor not matched (non-fatal)")
+        else:
+            print("[battcap] NOTE: bq27541_fuelgauger.c not found (non-fatal)")
 
         # Strict self-check: both getter functions must contain the marker.
         s2 = open(p, encoding="utf-8", errors="replace").read()
