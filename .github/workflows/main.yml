@@ -85,11 +85,10 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   which pins every CPU policy (incl. the prime core) at max frequency - the
 #                   "big core locked at 100%" symptom. DEFAULT_GOVERNOR (default conservative)
 #                   switches the compile-time default to conservative (built in by this
-#                   defconfig). The compile-time default alone is not enough: the ROM's
-#                   init.qcom.post_boot.sh echoes schedutil into policy0/4/7 on every boot,
-#                   overriding it. So a ramdisk script re-applies the chosen governor after
-#                   boot_completed (async, with a widening backoff to win that race). Set
-#                   DEFAULT_GOVERNOR=performance to keep the stock locked default.
+#                   defconfig). A previous ramdisk script that tried to re-apply the governor
+#                   at runtime was not effective on this ROM and has been removed; no
+#                   governor script is injected now. Set DEFAULT_GOVERNOR=performance to keep
+#                   the stock locked default.
 #  5b. brain        OnePlus' vendor.oneplus.hardware.brain@1.0-service force-boosts cpu7 to
 #                   max on every screen-on. arter97's ramdisk kills it; a plain AK3 build
 #                   keeps the ROM ramdisk and does not. DISABLE_BRAIN (default on) injects a
@@ -184,7 +183,9 @@ jobs:
       # blu_spark_defconfig (CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y; arter97's stock kernel does
       # not ship it) and ramps frequency with load. schedutil is already the ROM's runtime
       # on-boot governor, so setting it as the compile-time default changes nothing;
-      # "performance" keeps the stock locked-at-max default.
+      # "performance" keeps the stock locked-at-max default. The old runtime override
+      # script has been removed (it did not work on this ROM) - this knob is compile-time
+      # only now.
       DEFAULT_GOVERNOR: "conservative"
       # "0" (default): do NOT replace the boot dt segment. AnyKernel3's flash_boot
       #   repacks the ROM's existing dt, so the kernel is tested against the exact
@@ -1935,8 +1936,26 @@ jobs:
             else:
                 print("[wlanabi] cnss_set_fw_version already exported")
         else:
-            print("[wlanabi] NOTE: cnss_set_fw_version not defined in kernel tree "
-                  "(expected from a vendor ko); self-check will report it")
+            # The OOS10 vendor qca_cld3_wlan.ko imports cnss_set_fw_version, but this
+            # source tree has no CNSS driver (only CNSS dt bindings). The author's R71
+            # kernel does not export it either - its wlan.ko is a different build that
+            # never references it. Our ROM's ko does, so provide an ABI-compatible
+            # no-op export. Verified from the ko's single R_AARCH64_CALL26 site: two
+            # 32-bit version words are passed in W0/W1 and the return value is unused.
+            stub = textwrap.dedent("""\
+
+            /* [workflow-wlanabi] cnss_set_fw_version: OOS10 vendor qca_cld3_wlan.ko
+             * imports this, but this tree ships no CNSS driver defining it. No-op
+             * export - the ko only reports its firmware version through it. */
+            void cnss_set_fw_version(unsigned int fw_version, unsigned int fw_revision)
+            {
+            }
+            EXPORT_SYMBOL(cnss_set_fw_version);
+            """)
+            with open("kernel/wifi_abi_export.c", "a", newline="") as fh:
+                fh.write(stub)
+            print("[wlanabi] added cnss_set_fw_version no-op stub to "
+                  "kernel/wifi_abi_export.c")
         PY
     - name: Configure kernel
       run: |
@@ -2452,12 +2471,14 @@ jobs:
               WLANABI_MISSING="$WLANABI_MISSING $sym"
             fi
           done
-          # cnss_set_fw_version is optional here: it may legitimately be provided by a
-          # separate vendor CNSS module at runtime, so report but do not fail on it.
+          # cnss_set_fw_version is imported by the OOS10 vendor qca_cld3_wlan.ko and
+          # is NOT provided by any vendor ko on this ROM (verified on-device). It must
+          # be exported by vmlinux - a no-op stub is added above when the tree lacks it.
           if aarch64-linux-gnu-nm out/vmlinux | grep -qE " [TtDd] cnss_set_fw_version$"; then
             echo "  [OK]      cnss_set_fw_version"
           else
-            echo "  [INFO]    cnss_set_fw_version not in vmlinux (may come from a vendor ko)"
+            echo "  [MISSING] cnss_set_fw_version"
+            WLANABI_MISSING="$WLANABI_MISSING cnss_set_fw_version"
           fi
           if [ -n "$WLANABI_MISSING" ]; then
             echo "wlan.ko ABI FAIL - symbols not exported by vmlinux:$WLANABI_MISSING"
@@ -2678,69 +2699,9 @@ jobs:
           echo "brain-tweak: DISABLE_BRAIN=0 - leaving brain service alone"
         fi
 
-        # 4c) Make the compile-time DEFAULT_GOVERNOR actually stick at runtime.
-        #     The compile-time default (CONFIG_CPU_FREQ_DEFAULT_GOV_*) is overwritten on
-        #     every boot by the ROM's init.qcom.post_boot.sh, which echoes schedutil into
-        #     policy0/4/7 - that is why "conservative" never appeared and cpu7 sat at max.
-        #     This script re-applies the chosen governor to every policy after boot and
-        #     re-checks a few times to win any race with post_boot. Volatile (sysfs only).
-        GOV_OVERRIDE=0
-        if [ -n "$DEFAULT_GOVERNOR" ] && [ "$DEFAULT_GOVERNOR" != "schedutil" ]; then
-          GOV_OVERRIDE=1
-          mkdir -p AnyKernel3/ramdisk AnyKernel3/patch
-          cat > AnyKernel3/ramdisk/set_governor.sh <<'GOV_EOF'
-        #!/vendor/bin/sh
-        # Re-apply the chosen governor after the ROM's post_boot.sh has run.
-        exec > /dev/kmsg 2>&1
-        GOV=__GOV__
-        
-        apply_gov() {
-          for p in /sys/devices/system/cpu/cpufreq/policy*; do
-            [ -f "$p/scaling_available_governors" ] || continue
-            grep -qw "$GOV" "$p/scaling_available_governors" 2>/dev/null || continue
-            [ "$(cat "$p/scaling_governor" 2>/dev/null)" = "$GOV" ] && continue
-            echo "$GOV" > "$p/scaling_governor" 2>/dev/null
-          done
-        }
-        
-        # Wait for the cpufreq sysfs to appear, then apply and re-apply on a widening
-        # backoff so a late post_boot write of schedutil gets overwritten.
-        w=0
-        while [ $w -lt 30 ] && [ ! -d /sys/devices/system/cpu/cpufreq/policy0 ]; do
-          sleep 1
-          w=$((w + 1))
-        done
-        apply_gov
-        for t in 1 2 4 8 16; do
-          sleep $t
-          apply_gov
-        done
-        echo "gov-tweak: governor=$GOV applied to all cpu policies"
-        GOV_EOF
-          sed -i "s/__GOV__/$DEFAULT_GOVERNOR/" AnyKernel3/ramdisk/set_governor.sh
-          chmod 0755 AnyKernel3/ramdisk/set_governor.sh
-          
-          cat > AnyKernel3/patch/gov_init.rc <<'GOV_RC_EOF'
-        # gov-tweak: re-apply governor after ROM post_boot sets schedutil
-        on property:sys.boot_completed=1
-            exec_background u:r:init:s0 root root -- /vendor/bin/sh /set_governor.sh
-        GOV_RC_EOF
-          
-          cat > AnyKernel3/patch/gov_flash.sh <<'GOV_FLASH_EOF'
-        # Flash-time wiring for the governor re-apply.
-        set_perm 0 0 0755 "$ramdisk/set_governor.sh"
-        if ! grep -q 'gov-tweak' "$ramdisk/init.rc" 2>/dev/null; then
-          cat "$patch/gov_init.rc" >> "$ramdisk/init.rc"
-        fi
-        ui_print "- gov-tweak: __GOV__ will be re-applied after boot"
-        GOV_FLASH_EOF
-          chmod 0755 AnyKernel3/patch/gov_flash.sh
-          sed -i "s/__GOV__/$DEFAULT_GOVERNOR/" AnyKernel3/patch/gov_flash.sh
-          echo "gov-tweak: prepared runtime governor override ($DEFAULT_GOVERNOR)"
-        else
-          echo "gov-tweak: no runtime override (governor empty or schedutil)"
-        fi
-
+        # 4c) Runtime governor override removed: the ramdisk set_governor.sh was
+        #     not effective on this ROM, so no governor script is injected any more.
+        #     DEFAULT_GOVERNOR only selects the compile-time default now.
         # 4d) Bring zram up at boot with the chosen compressor (lz4) and size.
         #     CONFIG_ZRAM=y only provides the driver: on this dynamic-partition ROM the
         #     stock post_boot.sh cannot pick a backing device and leaves zram disabled
@@ -2763,12 +2724,11 @@ jobs:
         #    i.e. dump_boot + write_boot (split_boot + flash_boot skip the ramdisk entirely).
         #    With the patch off we keep the original split/flash pair so behaviour is unchanged.
         # Any ramdisk injection requires unpack+repack (dump_boot/write_boot).
-        if [ "$F2FS_LIVE_PATCH" = "1" ] || [ "$DISABLE_BRAIN" = "1" ] || [ "$GOV_OVERRIDE" = "1" ] || [ "$ZRAM_BOOT" = "1" ]; then
+        if [ "$F2FS_LIVE_PATCH" = "1" ] || [ "$DISABLE_BRAIN" = "1" ] || [ "$ZRAM_BOOT" = "1" ]; then
           AK_DUMP="dump_boot;"
           AK_WRITE="write_boot;"
           AK_F2FS=""
           AK_PERMS=""
-          AK_GOV=""
           AK_ZRAM=""
           # f2fs fstab is applied while flashing, before write_boot repacks the ramdisk.
           if [ "$F2FS_LIVE_PATCH" = "1" ]; then
@@ -2777,10 +2737,6 @@ jobs:
           # Fix perms and append the brain trigger into init.rc, idempotent by marker.
           if [ "$DISABLE_BRAIN" = "1" ]; then
             AK_PERMS="set_perm 0 0 0755 \$ramdisk/disable_brain.sh; if ! grep -q 'brain-tweak' \$ramdisk/init.rc 2>/dev/null; then cat \$patch/brain_init.rc >> \$ramdisk/init.rc; fi;"
-          fi
-          # Governor re-apply script, applied at flash time before repack.
-          if [ "$GOV_OVERRIDE" = "1" ]; then
-            AK_GOV=". \$patch/gov_flash.sh;"
           fi
           # Boot-time zram enable, applied at flash time before repack.
           if [ "$ZRAM_BOOT" = "1" ]; then
@@ -2791,7 +2747,6 @@ jobs:
           AK_WRITE="flash_boot;"
           AK_F2FS=""
           AK_PERMS=""
-          AK_GOV=""
           AK_ZRAM=""
         fi
         printf '%s\n' \
@@ -2831,7 +2786,6 @@ jobs:
           'install() {' \
           "$AK_DUMP" \
           "$AK_F2FS" \
-          "$AK_GOV" \
           "$AK_ZRAM" \
           "$AK_PERMS" \
           "$AK_WRITE" \
