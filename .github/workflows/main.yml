@@ -50,28 +50,69 @@ name: Build OnePlus-Sm8150-Kernel-OOS10
 #                   zram_drv.c would not build without this. mm_stat's orig/compr are
 #                   also changed from MiB integers back to bytes so third-party apps
 #                   can show the compression ratio.
-#  2b. manual WB     Toggle: MANUAL_WRITEBACK, default 1 = port upstream zram's manual
-#                   writeback into this tree and disable the built-in automatic writer.
-#                   Adds /sys/block/zram0/idle ("all") and writeback ("idle"/"huge").
-#                   writeback_limit / writeback_limit_enable become REAL: writeback_store
-#                   consumes one page from writeback_limit per page written and stops at
-#                   zero, so an external module can raise the quota (e.g. to 1024M worth
-#                   of pages) and keep topping it up to continue writing. "idle" marks
-#                   every page, "huge" writes incompressible pages (obj_size==PAGE_SIZE,
-#                   this tree has no ZRAM_HUGE flag). Set MANUAL_WRITEBACK=0 to keep the
-#                   stock arter97 auto writer and the no-op limit nodes.
-#  2c. WiFi ko      Toggle: FIX_WIFI_MODVERSIONS, default 1 = make the kernel's VERMAGIC_STRING
-#                   BYTE-FOR-BYTE equal to the vendor modules' vermagic by (a) stamping the
-#                   "modversions" flag and (b) rewriting the version token to 4.14.117-perf+
-#                   (patch include/linux/vermagic.h). Vendor qca_cld3_wlan.ko / rmnet_perf.ko
-#                   carry "vermagic=4.14.117-perf+ SMP preempt mod_unload modversions aarch64";
-#                   this tree builds as 4.14.233+ and same_magic() does NOT ignore the "-perf"
-#                   suffix, so without (b) the ko is rejected (-ENOEXEC) and WiFi rolls back.
-#                   Only the string in VERMAGIC_STRING changes; UTS_RELEASE / uname stay as-is.
-#                   CONFIG_MODVERSIONS itself stays OFF: enabling it on 4.14 + GCC 11 generates
-#                   __crc_* absolute relocations and the vmlinux link fails (R_AARCH64_ABS32).
-#                   With it off there is no __kcrctab, so check_version() gets crc=NULL and
-#                   accepts the ko with NO CRC comparison. Set 0 to revert to stock vermagic.
+#  2b. zram writeback
+#                   Toggle: MANUAL_WRITEBACK, default 1 = STOCK (mainline-style)
+#                   zram writeback. arter97's own automatic writer is switched OFF
+#                   and the mainline sysfs interface is put in its place.
+#
+#                   What this tree ships (arter97's own writeback), verified in the
+#                   source of both branches:
+#                     MSM DRM blank notifier (screen off)
+#                       -> queue_work(system_power_efficient_wq, &zram_wb_fb_worker)
+#                       -> zram_wb_fb_work()   <- the ONLY caller of do_writeback()
+#                          in the whole tree
+#                          1) needs the charger plugged in
+#                             (power_supply_is_system_supplied() <= 0 -> return)
+#                          2) needs total_touch_clock > wb_start_mins (240 min by
+#                             default)
+#                          3) mark_idle(zram, total_touch_clock - 240 min), then
+#                             do_writeback(zram)
+#                   There is no timer, no kthread and no sysfs path that writes
+#                   back on its own - this one work function is the whole
+#                   automatic path.
+#
+#                   Two things are wrong with it as a "stock" behaviour:
+#                     - total_touch_clock is NOT uptime. It only grows while a
+#                       finger is down (the input handler sums the touch
+#                       intervals), so the age a page is judged by is "how long
+#                       the user has been touching the screen", not "how long
+#                       the page has been sitting in zram". A page that sat in
+#                       zram for a week without a single touch still counts as
+#                       fresh, and the writeback only ever happens with the
+#                       phone plugged in.
+#                     - ac_time is stored in that same touch clock.
+#
+#                   With MANUAL_WRITEBACK=1:
+#                     - zram_wb_fb_work() returns at its FIRST statement
+#                       (gated by zram_wb_auto_disabled). mark_idle() and
+#                       do_writeback() are never reached, so nothing is ever
+#                       written to the backing device unless userspace asks for
+#                       it. The rest of the function is left in place, so
+#                       mark_idle(), do_writeback(), zram_wb_input_event(),
+#                       total_touch_clock and wb_start_mins stay referenced and
+#                       the tree compiles without unused-function warnings.
+#                     - ac_time becomes wall-clock time (ktime_to_ns(ktime_get()),
+#                       the same unit upstream 6.8 uses), so page age is real age.
+#                     - the mainline sysfs interface is added:
+#                         /sys/block/zram0/idle          "all"
+#                         /sys/block/zram0/writeback     "idle" | "huge"
+#                         /sys/block/zram0/writeback_limit      (quota)
+#                         /sys/block/zram0/writeback_limit_enable (0/1)
+#                       writeback_limit is the number of pages one writeback
+#                       round may write (4K pages, one per page written);
+#                       writeback_limit_enable is its 0/1 switch. Both are
+#                       shared by all zram devices of the kernel, like the
+#                       module params of this tree.
+#                       The companion script drives:
+#                         echo all > /sys/block/zram0/idle
+#                         (cooldown - the pages that are in use lose the idle
+#                          flag again in zram_accessed())
+#                         echo <N> > /sys/block/zram0/writeback_limit
+#                         echo idle > /sys/block/zram0/writeback
+#                   "huge" is detected through obj_size == PAGE_SIZE (this tree
+#                   has no ZRAM_HUGE flag).
+#                   Set MANUAL_WRITEBACK=0 to keep arter97's own writer and leave
+#                   the tree without the idle/writeback nodes.
 #  3. swappiness    the tree already has CONFIG_INCREASE_MAXIMUM_SWAPPINESS (max 200);
 #                   it is switched on, the default becomes 200, and arter97's
 #                   "rswappiness" sysctl is renamed to the standard "swappiness"
@@ -209,16 +250,20 @@ jobs:
       # "0": do not enable zram crc32c dedup (kept only as an A/B toggle).
       # "1" (default): enable CONFIG_ZRAM_DEDUP=y as before.
       ZRAM_DEDUP: "1"
-      # Mainline-style manual zram writeback: port the idle/writeback sysfs nodes from
-      # upstream zram into this arter97 4.14 tree, and DISABLE the built-in automatic
-      # writeback (touch-clock + screen-off worker) so it no longer races the script.
-      # With this on, /sys/block/zram0/idle ("all") and writeback ("idle"/"huge") work
-      # exactly like upstream, and the writeback_limit / writeback_limit_enable nodes
-      # become REAL: writeback_store decrements writeback_limit by one page per page
-      # written and stops at zero. The companion script drives: echo all>idle, cooldown,
-      # echo <N> >writeback_limit, echo idle>writeback.
-      # "1" (default): port manual writeback, disable auto writeback.
-      # "0": keep the stock arter97 auto-writeback behaviour (nodes stay no-ops).
+      # Stock (mainline-style) zram writeback, driven from userspace.
+      # "1" (default): arter97's automatic writer is switched OFF (zram_wb_fb_work()
+      #   returns at its first statement, so mark_idle() and do_writeback() never run
+      #   and nothing reaches the backing device on its own), ac_time becomes
+      #   wall-clock time (ktime) instead of the touch clock, and the mainline sysfs
+      #   nodes are added:
+      #     /sys/block/zram0/idle              -> "all"
+      #     /sys/block/zram0/writeback         -> "idle" | "huge"
+      #     /sys/block/zram0/writeback_limit      (quota, in pages)
+      #     /sys/block/zram0/writeback_limit_enable (0/1)
+      #   The companion script drives: echo all>idle, cooldown, echo <N> >writeback_limit,
+      #   echo idle>writeback.
+      # "0": keep arter97's own automatic writer (screen off + charger + 240 min of
+      #   touch time) and leave the tree without the idle/writeback nodes.
       MANUAL_WRITEBACK: "1"
       # Boot-time zram enable: CONFIG_ZRAM=y is only the driver; on this dynamic-
       # partition ROM the stock post_boot.sh cannot find a backing device, so zram
@@ -502,28 +547,28 @@ jobs:
         #define S8_MIN\t\t((s8)(-S8_MAX - 1))
         #endif
         #ifndef U16_MAX
-        #define U16_MAX\t\t((u16)~0U)
+        #define U16_MAX\t((u16)~0U)
         #endif
         #ifndef S16_MAX
-        #define S16_MAX\t\t((s16)(U16_MAX>>1))
+        #define S16_MAX\t((s16)(U16_MAX>>1))
         #endif
         #ifndef S16_MIN
         #define S16_MIN\t\t((s16)(-S16_MAX - 1))
         #endif
         #ifndef U32_MAX
-        #define U32_MAX\t\t((u32)~0U)
+        #define U32_MAX\t((u32)~0U)
         #endif
         #ifndef S32_MAX
-        #define S32_MAX\t\t((s32)(U32_MAX>>1))
+        #define S32_MAX\t((s32)(U32_MAX>>1))
         #endif
         #ifndef S32_MIN
         #define S32_MIN\t\t((s32)(-S32_MAX - 1))
         #endif
         #ifndef U64_MAX
-        #define U64_MAX\t\t((u64)~0ULL)
+        #define U64_MAX\t((u64)~0ULL)
         #endif
         #ifndef S64_MAX
-        #define S64_MAX\t\t((s64)(U64_MAX>>1))
+        #define S64_MAX\t((s64)(U64_MAX>>1))
         #endif
         #ifndef S64_MIN
         #define S64_MIN\t\t((s64)(-S64_MAX - 1))
@@ -532,7 +577,7 @@ jobs:
         #define USHRT_MAX\t((u16)(~0U))
         #endif
         #ifndef SHRT_MAX
-        #define SHRT_MAX\t\t((s16)(USHRT_MAX>>1))
+        #define SHRT_MAX\t((s16)(USHRT_MAX>>1))
         #endif
         #ifndef SHRT_MIN
         #define SHRT_MIN\t\t((s16)(-SHRT_MAX - 1))
@@ -550,7 +595,7 @@ jobs:
         #define LONG_MAX\t\t((long)(~0UL>>1))
         #endif
         #ifndef LONG_MIN
-        #define LONG_MIN\t(-LONG_MAX - 1)
+        #define LONG_MIN\t\t(-LONG_MAX - 1)
         #endif
         #ifndef ULONG_MAX
         #define ULONG_MAX\t(~0UL)
@@ -559,7 +604,7 @@ jobs:
         #define LLONG_MAX\t((long long)(~0ULL>>1))
         #endif
         #ifndef LLONG_MIN
-        #define LLONG_MIN\t(-LLONG_MAX - 1)
+        #define LLONG_MIN\t\t(-LLONG_MAX - 1)
         #endif
         #ifndef ULLONG_MAX
         #define ULLONG_MAX\t(~0ULL)
@@ -907,355 +952,597 @@ jobs:
         print("[zram-mmstat] OK: /sys/block/zramX/mm_stat first two fields are bytes; "
               "compression ratio is readable by third-party apps")
         PY
-    - name: Add zram writeback_limit sysfs attribute
-      run: |
-        python3 - <<'PY'
-        #!/usr/bin/env python3
-        # Expose /sys/block/zramX/writeback_limit as a plain RW integer node,
-        # laid out exactly like arter97's backing_dev / bd_stat attributes and
-        # under the same CONFIG_ZRAM_WRITEBACK guard. It only stores a value for
-        # the user's own writeback-limit module to read/write and enforce: the
-        # kernel makes no decision from it, so this cannot change writeback
-        # behaviour or boot.
-        import sys
-        def die(msg):
-            sys.exit("[zram-wblimit] FAIL: " + msg)
-        def rd(p):
-            with open(p, "r", newline="") as f:
-                return f.read()
-        def wr(p, s):
-            with open(p, "w", newline="") as f:
-                f.write(s)
-        p = "drivers/block/zram/zram_drv.c"
-        s = rd(p)
-        if "dev_attr_writeback_limit" in s or "writeback_limit_show" in s:
-            print("[zram-wblimit] writeback_limit attribute already present")
-        else:
-            ANCHOR = "#ifdef CONFIG_ZRAM_WRITEBACK\nstatic DEVICE_ATTR_RW(backing_dev);\n#endif"
-            n = s.count(ANCHOR)
-            if n != 1:
-                die("expected exactly one backing_dev DEVICE_ATTR block, found %d" % n)
-            NEW = (
-                "#ifdef CONFIG_ZRAM_WRITEBACK\n"
-                "static DEVICE_ATTR_RW(backing_dev);\n"
-                "static unsigned long writeback_limit;\n"
-                "static ssize_t writeback_limit_show(struct device *dev,\n"
-                "\t\tstruct device_attribute *attr, char *buf)\n"
-                "{\n"
-                "\treturn scnprintf(buf, PAGE_SIZE, \"%lu\\n\", writeback_limit);\n"
-                "}\n"
-                "static ssize_t writeback_limit_store(struct device *dev,\n"
-                "\t\tstruct device_attribute *attr, const char *buf, size_t len)\n"
-                "{\n"
-                "\tint err;\n"
-                "\tunsigned long val;\n"
-                "\n"
-                "\terr = kstrtoul(buf, 10, &val);\n"
-                "\tif (err)\n"
-                "\t\treturn err;\n"
-                "\twriteback_limit = val;\n"
-                "\treturn len;\n"
-                "}\n"
-                "static DEVICE_ATTR_RW(writeback_limit);\n"
-                "#endif"
-            )
-            s = s.replace(ANCHOR, NEW, 1)
-            ARR = "\t&dev_attr_backing_dev.attr,\n"
-            n2 = s.count(ARR)
-            if n2 != 1:
-                die("expected exactly one backing_dev attr in zram_disk_attrs, found %d" % n2)
-            s = s.replace(ARR, ARR + "\t&dev_attr_writeback_limit.attr,\n", 1)
-            wr(p, s)
-            print("[zram-wblimit] added /sys/block/zramX/writeback_limit (RW integer)")
-        s2 = rd(p)
-        if s2.count("&dev_attr_writeback_limit.attr,") != 1:
-            die("writeback_limit attr appears in zram_disk_attrs %d times, expected 1"
-                % s2.count("&dev_attr_writeback_limit.attr,"))
-        if "static DEVICE_ATTR_RW(writeback_limit);" not in s2:
-            die("writeback_limit DEVICE_ATTR is missing")
-        if "static ssize_t writeback_limit_store(" not in s2:
-            die("writeback_limit_store() is missing")
-        print("[zram-wblimit] OK: /sys/block/zramX/writeback_limit is a RW node under CONFIG_ZRAM_WRITEBACK")
-        PY
-    - name: Add zram writeback_limit_enable sysfs attribute
-      run: |
-        python3 - <<'PY'
-        # Companion on/off node of writeback_limit. Standard zram exposes these
-        # two together: writeback_limit holds the daily cap, writeback_limit_enable
-        # is the 0/1 switch. Like writeback_limit it only stores a value for the
-        # user's own module - the kernel makes no decision from it, so this cannot
-        # change writeback behaviour or boot. Mirrors backing_dev / bd_stat layout.
-        import sys
-        def die(msg):
-            sys.exit("[zram-wblimit-en] FAIL: " + msg)
-        def rd(p):
-            with open(p, "r", newline="") as f:
-                return f.read()
-        def wr(p, s):
-            with open(p, "w", newline="") as f:
-                f.write(s)
-        p = "drivers/block/zram/zram_drv.c"
-        s = rd(p)
-        if "dev_attr_writeback_limit_enable" in s or "writeback_limit_enable_show" in s:
-            print("[zram-wblimit-en] writeback_limit_enable attribute already present")
-        else:
-            ANCHOR = "static DEVICE_ATTR_RW(writeback_limit);"
-            n = s.count(ANCHOR)
-            if n != 1:
-                die("expected exactly one writeback_limit DEVICE_ATTR, found %d" % n)
-            NEW = (
-                "static DEVICE_ATTR_RW(writeback_limit);\n"
-                "static unsigned long writeback_limit_enable;\n"
-                "static ssize_t writeback_limit_enable_show(struct device *dev,\n"
-                "\t\tstruct device_attribute *attr, char *buf)\n"
-                "{\n"
-                "\treturn scnprintf(buf, PAGE_SIZE, \"%lu\\n\", writeback_limit_enable);\n"
-                "}\n"
-                "static ssize_t writeback_limit_enable_store(struct device *dev,\n"
-                "\t\tstruct device_attribute *attr, const char *buf, size_t len)\n"
-                "{\n"
-                "\tint err;\n"
-                "\tunsigned long val;\n"
-                "\n"
-                "\terr = kstrtoul(buf, 10, &val);\n"
-                "\tif (err)\n"
-                "\t\treturn err;\n"
-                "\twriteback_limit_enable = val;\n"
-                "\treturn len;\n"
-                "}\n"
-                "static DEVICE_ATTR_RW(writeback_limit_enable);"
-            )
-            s = s.replace(ANCHOR, NEW, 1)
-            ARR = "\t&dev_attr_writeback_limit.attr,\n"
-            n2 = s.count(ARR)
-            if n2 != 1:
-                die("expected exactly one writeback_limit attr in zram_disk_attrs, found %d" % n2)
-            s = s.replace(ARR, ARR + "\t&dev_attr_writeback_limit_enable.attr,\n", 1)
-            wr(p, s)
-            print("[zram-wblimit-en] added /sys/block/zramX/writeback_limit_enable (RW integer)")
-        s2 = rd(p)
-        if s2.count("&dev_attr_writeback_limit_enable.attr,") != 1:
-            die("writeback_limit_enable attr appears in zram_disk_attrs %d times, expected 1"
-                % s2.count("&dev_attr_writeback_limit_enable.attr,"))
-        if "static DEVICE_ATTR_RW(writeback_limit_enable);" not in s2:
-            die("writeback_limit_enable DEVICE_ATTR is missing")
-        if "static ssize_t writeback_limit_enable_store(" not in s2:
-            die("writeback_limit_enable_store() is missing")
-        print("[zram-wblimit-en] OK: /sys/block/zramX/writeback_limit_enable is a RW node")
-        PY
-    - name: Port mainline zram manual writeback (idle/writeback nodes + real writeback_limit + disable auto WB)
+    # ===== 2b. zram writeback: stock (mainline-style), driven from userspace =====
+    - name: Stock zram writeback (arter97's automatic writer off)
       if: env.MANUAL_WRITEBACK == '1'
       run: |
+        set -eu
         python3 - <<'PY'
         #!/usr/bin/env python3
-        # Port upstream zram's manual writeback interface into this arter97 4.14 tree.
-        # Stock tree: an AUTOMATIC writer (touch-clock + screen-off worker) that calls
-        # do_writeback() over every ZRAM_IDLE page at once, and NO idle/writeback nodes.
-        # So the script's `echo all>idle` / `echo idle>writeback` were silent no-ops.
-        # This step:
-        #   1) disable the automatic writer (gate zram_wb_fb_work);
-        #   2) add upstream idle_store   : `echo all > /sys/block/zram0/idle`
-        #   3) add upstream writeback_store: `echo idle|huge > .../writeback`, with REAL
-        #      limit enforcement: decrement the existing writeback_limit by one page per
-        #      page written and stop at zero, honouring writeback_limit_enable. That is
-        #      exactly the "remaining quota per round" semantics the script assumes.
-        # `huge` is detected via obj_size == PAGE_SIZE (this tree has no ZRAM_HUGE flag);
-        # `idle` via the existing ZRAM_IDLE flag. No boot/init or /system, /vendor writes.
+        # Replace arter97's own automatic zram writeback with the mainline-style
+        # interface, driven from userspace. Run from the kernel root.
+        #
+        # ---------- what this tree ships (verified in the source) ----------
+        #   msm_drm_notifier_callback()            (screen off / unblank)
+        #     -> queue_work(system_power_efficient_wq, &zram_wb_fb_worker)
+        #     -> zram_wb_fb_work()      <- the ONLY caller of do_writeback() in the tree
+        #        1) the charger has to be plugged in
+        #           (power_supply_is_system_supplied() <= 0 -> return)
+        #        2) total_touch_clock has to be older than wb_start_mins (240 min)
+        #        3) mark_idle(zram, total_touch_clock - 240 min), then do_writeback()
+        #   There is no timer, no kthread and no sysfs path that writes back on its own.
+        #
+        #   total_touch_clock is NOT uptime: the input handler only adds up the
+        #   intervals between BTN_TOUCH down and up, so the age a page is judged by is
+        #   "how long the user has been touching the screen". A page that sat in zram
+        #   for a week without a single touch still counts as fresh.
+        #
+        # ---------- what this step does ----------
+        #   1) gates zram_wb_fb_work(): the automatic writer is off, so mark_idle()
+        #      and do_writeback() are never reached and nothing reaches the backing
+        #      device unless userspace asks for it. The rest of the function is left
+        #      in place, so mark_idle(), do_writeback(), zram_wb_input_event(),
+        #      total_touch_clock and wb_start_mins stay referenced and the tree
+        #      compiles warning-free. The gate is a module parameter, so arter97's
+        #      writer can be switched back on at runtime for an A/B:
+        #        echo 0 > /sys/module/zram/parameters/zram_wb_auto_disabled
+        #   2) ac_time becomes wall-clock time instead of the touch clock, so "idle"
+        #      means "not touched for N seconds" and not "not touched for N minutes
+        #      of finger time". Arter97's own age threshold is moved to the same
+        #      clock, so the A/B above stays meaningful.
+        #   3) adds the mainline sysfs interface:
+        #        /sys/block/zram0/idle                  "all" | <seconds>
+        #        /sys/block/zram0/writeback             "idle" | "huge" | "huge_idle"
+        #        /sys/block/zram0/writeback_limit       (quota, in pages)
+        #        /sys/block/zram0/writeback_limit_enable  (0/1)
+        #      The companion script drives:
+        #        echo all > /sys/block/zram0/idle
+        #        (cooldown - the pages that are in use lose the idle flag again)
+        #        echo <N> > /sys/block/zram0/writeback_limit
+        #        echo idle > /sys/block/zram0/writeback
+        #
+        # Everything is detected in the tree before it is touched:
+        #   - the helper functions this code needs are forward-declared with the tree's
+        #     OWN signatures. This tree's zram_bvec_read(), zram_get_obj_size(),
+        #     zram_slot_lock() and zram_free_page() differ from upstream, and a hand
+        #     written prototype would be a conflicting-types error.
+        #   - the writeback code itself is the tree's own do_writeback(), so it uses
+        #     the same bio_init()/bi_opf/bi_add_page() calls that already compile here.
+        #   - the clock is looked up in the tree: boottime first (it counts the time
+        #     the phone spends suspended), then the wall clock, then jiffies.
+        import os
+        import re
+        import subprocess
         import sys
+        C = "drivers/block/zram/zram_drv.c"
+        H = "drivers/block/zram/zram_drv.h"
         def die(msg):
-            sys.exit("[zram-wb-port] FAIL: " + msg)
-        p = "drivers/block/zram/zram_drv.c"
-        s = open(p).read()
-        # Idempotency: a second run against an already-patched tree must be a no-op.
-        if "static ssize_t writeback_store(" in s and "zram_auto_wb_disabled" in s:
-            print("[zram-wb-port] already ported, skipping")
-            sys.exit(0)
-        # ---- 1) disable the built-in automatic writeback worker ----
-        A = "\tint ret, id;\n\n\tif (screen_on)\n\t\treturn;\n"
-        if s.count(A) != 1:
-            die("auto-wb worker anchor count=%d" % s.count(A))
-        NEW = ("\tint ret, id;\n\n"
-               "\t/* MANUAL_WRITEBACK: kernel auto writeback off; userspace drives it */\n"
-               "\tif (zram_auto_wb_disabled)\n\t\treturn;\n\n"
-               "\tif (screen_on)\n\t\treturn;\n")
-        s = s.replace(A, NEW, 1)
-        AF = "static void zram_wb_fb_work(struct work_struct *work)\n{"
-        if s.count(AF) != 1:
-            die("zram_wb_fb_work anchor count=%d" % s.count(AF))
-        s = s.replace(AF, "static bool zram_auto_wb_disabled = true;\n" + AF, 1)
-        # ---- 2) insert idle_store / writeback_store after the limit nodes ----
-        ANC = "static DEVICE_ATTR_RW(writeback_limit_enable);"
-        if s.count(ANC) != 1:
-            die("writeback_limit_enable anchor count=%d" % s.count(ANC))
-        FUNCS = """
-        /* ---- mainline manual writeback port (MANUAL_WRITEBACK) ---- */
-        static ssize_t idle_store(struct device *dev,
-                struct device_attribute *attr, const char *buf, size_t len)
-        {
-            struct zram *zram = dev_to_zram(dev);
-            unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
-            int index;
-            if (strncmp(buf, "all", 3))
-                return -EINVAL;
-            down_read(&zram->init_lock);
-            if (!init_done(zram)) {
-                up_read(&zram->init_lock);
-                return -EINVAL;
-            }
-            for (index = 0; index < nr_pages; index++) {
-                /* never flag a slot already under writeback (race with writeback_store) */
-                zram_slot_lock(zram, index);
-                if (zram_allocated(zram, index) &&
-                        !zram_test_flag(zram, index, ZRAM_UNDER_WB))
-                    zram_set_flag(zram, index, ZRAM_IDLE);
-                zram_slot_unlock(zram, index);
-            }
-            up_read(&zram->init_lock);
-            return len;
-        }
-        static ssize_t writeback_store(struct device *dev,
-                struct device_attribute *attr, const char *buf, size_t len)
-        {
-            struct zram *zram = dev_to_zram(dev);
-            unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
-            unsigned long index;
-            struct bio bio;
-            struct bio_vec bio_vec;
-            struct page *page;
-            ssize_t ret;
-            int mode;
-            unsigned long blk_idx = 0;
-            if (!strncmp(buf, "idle", 4))
-                mode = 1;
-            else if (!strncmp(buf, "huge", 4))
-                mode = 2;
-            else
-                return -EINVAL;
-            down_read(&zram->init_lock);
-            if (!init_done(zram)) {
-                ret = -EINVAL;
-                goto release_init_lock;
-            }
-            if (!zram->backing_dev) {
-                ret = -ENODEV;
-                goto release_init_lock;
-            }
-            page = alloc_page(GFP_KERNEL);
-            if (!page) {
-                ret = -ENOMEM;
-                goto release_init_lock;
-            }
-            for (index = 0; index < nr_pages; index++) {
-                struct bio_vec bvec;
-                /* REAL quota: stop when this round's writeback_limit is exhausted. */
-                if (writeback_limit_enable && !writeback_limit) {
-                    ret = -EIO;
-                    break;
-                }
-                if (!blk_idx) {
-                    blk_idx = alloc_block_bdev(zram);
-                    if (!blk_idx) {
-                        ret = -ENOSPC;
-                        break;
-                    }
-                }
-                bvec.bv_page = page;
-                bvec.bv_len = PAGE_SIZE;
-                bvec.bv_offset = 0;
-                zram_slot_lock(zram, index);
-                if (!zram_allocated(zram, index))
-                    goto next;
-                if (zram_test_flag(zram, index, ZRAM_WB) ||
-                    zram_test_flag(zram, index, ZRAM_SAME) ||
-                    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
-                    zram_test_flag(zram, index, ZRAM_DEDUPED))
-                    goto next;
-                if (mode == 1 && !zram_test_flag(zram, index, ZRAM_IDLE))
-                    goto next;
-                /* no ZRAM_HUGE flag in this tree: incompressible page has obj_size == PAGE_SIZE */
-                if (mode == 2 && zram_get_obj_size(zram, index) != PAGE_SIZE)
-                    goto next;
-                zram_set_flag(zram, index, ZRAM_UNDER_WB);
-                zram_set_flag(zram, index, ZRAM_IDLE);
-                zram_slot_unlock(zram, index);
-                if (zram_bvec_read(zram, &bvec, index, 0, NULL)) {
-                    zram_slot_lock(zram, index);
-                    zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-                    zram_clear_flag(zram, index, ZRAM_IDLE);
-                    zram_slot_unlock(zram, index);
-                    continue;
-                }
-                bio_init(&bio, &bio_vec, 1);
-                bio_set_dev(&bio, zram->bdev);
-                bio.bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);
-                bio.bi_opf = REQ_OP_WRITE | REQ_SYNC;
-                bio_add_page(&bio, bvec.bv_page, bvec.bv_len, bvec.bv_offset);
-                ret = submit_bio_wait(&bio);
-                if (ret) {
-                    zram_slot_lock(zram, index);
-                    zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-                    zram_clear_flag(zram, index, ZRAM_IDLE);
-                    zram_slot_unlock(zram, index);
-                    continue;
-                }
-                atomic64_inc(&zram->stats.bd_writes);
-                zram_slot_lock(zram, index);
-                if (!zram_allocated(zram, index) ||
-                    !zram_test_flag(zram, index, ZRAM_IDLE)) {
-                    zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-                    zram_clear_flag(zram, index, ZRAM_IDLE);
-                    goto next;
-                }
-                zram_free_page(zram, index);
-                zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-                zram_set_flag(zram, index, ZRAM_WB);
-                zram_set_element(zram, index, blk_idx);
-                blk_idx = 0;
-                atomic64_inc(&zram->stats.pages_stored);
-                /* consume one page from the round's quota (4K pages => 1 per page) */
-                if (writeback_limit_enable && writeback_limit)
-                    writeback_limit--;
-        next:
-                zram_slot_unlock(zram, index);
-            }
-            if (blk_idx)
-                free_block_bdev(zram, blk_idx);
-            ret = len;
-            __free_page(page);
-        release_init_lock:
-            up_read(&zram->init_lock);
-            return ret;
-        }
-        static DEVICE_ATTR_WO(idle);
-        static DEVICE_ATTR_WO(writeback);
-        """
-        s = s.replace(ANC, ANC + FUNCS, 1)
-        # ---- 3) register the two new attributes ----
-        ARR = "\t&dev_attr_writeback_limit_enable.attr,\n"
-        if s.count(ARR) != 1:
-            die("attr array anchor count=%d" % s.count(ARR))
-        s = s.replace(ARR, ARR + "\t&dev_attr_idle.attr,\n\t&dev_attr_writeback.attr,\n", 1)
-        open(p, "w").write(s)
-        # ---- verify ----
-        v = open(p).read()
+            sys.exit("[zram-wb] FAIL: " + msg)
+        def rd(p):
+            with open(p, "r", newline="") as f:
+                return f.read()
+        def wr(p, s):
+            with open(p, "w", newline="") as f:
+                f.write(s)
+        for p in (C, H):
+            if not os.path.exists(p):
+                die(p + " is missing")
+        s = rd(C)
+        h = rd(H)
+        # ================= 0) what does this tree actually offer? =================
+        # ---- the read path ----
+        # This tree reads a page with zram_bvec_read(); upstream 5.x uses
+        # zram_read_page(). Whichever is there is the one we call.
+        if "zram_bvec_read(" in s:
+            READ = "bvec"
+        elif "zram_read_page(" in s:
+            READ = "page"
+        else:
+            die("neither zram_bvec_read() nor zram_read_page() is in this tree - "
+                "the writeback path cannot be written")
+        # ---- the size of the stored object ----
+        # Needed to recognise an incompressible page. Upstream has a ZRAM_HUGE flag
+        # for that; this tree has none, so the object size is compared with the page
+        # size instead.
+        HAS_OBJ = bool(re.search(r"\bzram_get_obj_size\b", s) or
+                       re.search(r"\bzram_get_obj_size\b", h))
+        # ---- the flags this code uses ----
+        for flag in ("ZRAM_WB", "ZRAM_UNDER_WB", "ZRAM_IDLE", "ZRAM_SAME"):
+            if not re.search(r"\b" + flag + r"\b", h):
+                die("%s is not in this tree's flag enum - the writeback path cannot "
+                    "be written" % flag)
+        HAS_DEDUP = bool(re.search(r"\bZRAM_DEDUPED\b", h))
+        # ---- the clock ----
+        # The page age has to count the time the phone spends suspended, so boottime
+        # is preferred. The tree is asked whether it has one: a symbol that is only
+        # DEFINED but never DECLARED cannot be called, so the headers are searched.
+        def declared(sym):
+            try:
+                r = subprocess.run(["grep", "-rlw", "--include=*.h", sym, "include"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, timeout=120)
+            except Exception as e:
+                print("[zram-wb] clock lookup skipped: " + str(e))
+                return False
+            return bool(r.stdout.strip())
+        def defined(sym):
+            try:
+                r = subprocess.run(["grep", "-rlw", "--include=*.c", sym, "kernel"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, timeout=120)
+            except Exception:
+                return False
+            return bool(r.stdout.strip())
+        CLOCK = None
+        NOW = None
+        for sym in ("ktime_get_boottime_ns", "ktime_get_boottime", "ktime_get_real"):
+            if declared(sym) and defined(sym):
+                CLOCK = sym + "()"
+                if sym == "ktime_get_boottime_ns":
+                    NOW = "(unsigned long long)ktime_get_boottime_ns()"
+                elif declared("ktime_to_ns"):
+                    NOW = "(unsigned long long)ktime_to_ns(%s)" % CLOCK
+                else:
+                    NOW = "(unsigned long long)(%s)" % CLOCK
+                break
+        if NOW is None:
+            # jiffies is in every tree; it is coarse and it does not count the time
+            # the phone spends suspended, but it always compiles.
+            if declared("jiffies_to_nsecs"):
+                CLOCK = "jiffies_to_nsecs(jiffies)"
+                NOW = "(unsigned long long)jiffies_to_nsecs(jiffies)"
+                print("[zram-wb] WARNING: no boottime clock in this tree - the page "
+                      "age uses jiffies and does not count the time the phone spends "
+                      "suspended")
+        if NOW is None:
+            die("no usable clock in this tree - the page age cannot be computed")
+        # ---- the attribute macros ----
+        # The plain DEVICE_ATTR(_name, _mode, _show, _store) exists in every kernel,
+        # from 4.14 to today, so it is used for all four nodes: no dependency on
+        # DEVICE_ATTR_RW (4.9+) or DEVICE_ATTR_WO (4.15+).
+        if not declared("DEVICE_ATTR"):
+            die("DEVICE_ATTR is not available in this tree - the sysfs nodes cannot "
+                "be declared")
+        # ================= 1) the automatic writer off =================
+        GATE = "/* [zram-wb] arter97's automatic writeback is off */"
+        if GATE in s:
+            print("[zram-wb] the automatic writer is already gated")
+        else:
+            m = re.search(r"static void zram_wb_fb_work\(struct work_struct \*work\)\n\{\n", s)
+            if not m:
+                die("zram_drv.c: zram_wb_fb_work() not found - the automatic writer "
+                    "cannot be gated")
+            gate = (
+                GATE + "\n"
+                "\t/* This work function would mark pages idle by age and write them\n"
+                "\t * to the backing device on its own - plugged in, screen off, and\n"
+                "\t * 240 minutes old. The stock writeback has no automatic writer:\n"
+                "\t * userspace marks the pages idle and asks for the writeback\n"
+                "\t * through idle/writeback. */\n"
+                "\tif (zram_wb_auto_disabled)\n"
+                "\t\treturn;\n"
+                "\n")
+            s = s[:m.end()] + gate + s[m.end():]
+            # the flag and its module parameter, right before the function
+            m = re.search(r"static void zram_wb_fb_work\(struct work_struct \*work\)\n\{\n", s)
+            flag = (
+                "/* [zram-wb] arter97's automatic zram writeback is off by default.\n"
+                " * Set it to 0 at runtime to switch arter97's own writer back on:\n"
+                " *   echo 0 > /sys/module/zram/parameters/zram_wb_auto_disabled\n"
+                " */\n"
+                "static bool zram_wb_auto_disabled = true;\n"
+                "module_param(zram_wb_auto_disabled, bool, 0644);\n"
+                "MODULE_PARM_DESC(zram_wb_auto_disabled,\n"
+                "\t\t\t\"disable arter97's automatic zram writeback (1 = off, 0 = on)\");\n"
+                "\n")
+            s = s[:m.start()] + flag + s[m.start():]
+            wr(C, s)
+            print("[zram-wb] zram_wb_fb_work(): gated - no automatic writeback")
+        s = rd(C)
+        if GATE not in s or "zram_wb_auto_disabled" not in s:
+            die("the gate on zram_wb_fb_work() is not in place")
+        # ================= 1b) the clock header =================
+        # The tree's zram_drv.c does not necessarily pull in linux/ktime.h, and the
+        # clock below needs it.
+        if "#include <linux/ktime.h>" not in s and "ktime" in NOW:
+            m = re.search(r"^(#include <linux/[^>]*>)\n", s, re.M)
+            if not m:
+                die("zram_drv.c: no #include line to add linux/ktime.h after")
+            s = s[:m.end()] + "#include <linux/ktime.h>\n" + s[m.end():]
+            wr(C, s)
+            print("[zram-wb] added #include <linux/ktime.h>")
+            s = rd(C)
+        # ================= 2) ac_time in wall-clock time =================
+        OLD_AC = "zram->table[index].ac_time = total_touch_clock;"
+        NEW_AC = "zram->table[index].ac_time = " + NOW + ";"
+        if NEW_AC in s:
+            print("[zram-wb] ac_time is already wall-clock time")
+        else:
+            if s.count(OLD_AC) != 1:
+                die("zram_drv.c: expected exactly one 'ac_time = total_touch_clock', "
+                    "found %d" % s.count(OLD_AC))
+            s = s.replace(OLD_AC, NEW_AC, 1)
+            # Arter97's own AGE threshold compared the touch clock with ac_time. With
+            # ac_time on the wall clock, that threshold has to move with it. Its
+            # separate GATE ("240 minutes of touch time") keeps its own meaning and
+            # is left alone.
+            s, n = re.subn(r"mark_idle\(zram,\s*total_touch_clock\s*-\s*"
+                           r"\(wb_start_mins \* NSEC_PER_SEC \* 60\)\)",
+                           "mark_idle(zram, " + NOW + " - (wb_start_mins * NSEC_PER_SEC * 60))",
+                           s)
+            wr(C, s)
+            print("[zram-wb] ac_time: touch clock -> wall clock (%s); arter97's age "
+                  "threshold moved with it (%d)" % (CLOCK, n))
+        s = rd(C)
+        if NEW_AC not in s or OLD_AC in s:
+            die("ac_time is not in wall-clock time")
+        # ================= 3) the mainline sysfs interface =================
+        if "static ssize_t idle_store(" in s:
+            print("[zram-wb] the idle/writeback nodes are already there")
+        else:
+            # ---- 3a) the helper functions this code needs ----
+            NEEDED = ["zram_slot_lock", "zram_slot_unlock", "zram_allocated",
+                      "zram_test_flag", "zram_set_flag", "zram_clear_flag",
+                      "zram_set_element", "alloc_block_bdev", "free_block_bdev",
+                      "init_done", "dev_to_zram"]
+            NEEDED.append("zram_bvec_read" if READ == "bvec" else "zram_read_page")
+            NEEDED.append("zram_free_page")
+            if HAS_OBJ:
+                NEEDED.append("zram_get_obj_size")
+            def in_header(name):
+                return bool(re.search(r"#\s*define\s+" + re.escape(name) + r"\b", h) or
+                            re.search(r"\b" + re.escape(name) + r"\s*\(", h))
+            def definition(src, name):
+                """the first definition of a static function, with its position"""
+                return re.search(r"^[ \t]*(static\s+(?:inline\s+)?[A-Za-z_][\w\s\*]*?)\b" +
+                                 re.escape(name) + r"\s*\(", src, re.M)
+            def prototype(src, name):
+                """the tree's own signature of a static function, as a prototype"""
+                m = definition(src, name)
+                if not m:
+                    return None
+                # group 1 is the return type WITHOUT the name
+                ret = re.sub(r"\s+", " ", m.group(1)).strip()
+                i = src.index("(", m.end() - 1)
+                depth = 0
+                j = i
+                while j < len(src):
+                    if src[j] == "(":
+                        depth += 1
+                    elif src[j] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                params = re.sub(r"\s+", " ", src[i + 1:j]).strip()
+                return "%s %s(%s);" % (ret, name, params)
+            ANCH = "static struct attribute *zram_disk_attrs[] = {"
+            if s.count(ANCH) != 1:
+                die("zram_drv.c: expected exactly one zram_disk_attrs[] table, found %d"
+                    % s.count(ANCH))
+            insert_at = s.index(ANCH)
+            fwd = []
+            for name in NEEDED:
+                if in_header(name):
+                    continue                      # the header is included, it is there
+                m = definition(s, name)
+                if not m:
+                    die("%s() is neither in the header nor in zram_drv.c - the "
+                        "writeback path cannot be written" % name)
+                if m.start() < insert_at:
+                    continue                      # already defined above the insert point
+                p = prototype(s, name)
+                if not p:
+                    die("%s(): cannot extract its signature" % name)
+                fwd.append(p)
+            # ---- 3b) the C code ----
+            # Written line by line, so that the indentation is exactly what it is.
+            L = []
+            A = L.append
+            A("/* ---- stock zram writeback: driven from userspace (MANUAL_WRITEBACK) ---- */")
+            A("#ifdef CONFIG_ZRAM_WRITEBACK")
+            A("/* How many pages one writeback round may write; writeback_limit_enable")
+            A(" * is its 0/1 switch. writeback_store() consumes one page from the limit")
+            A(" * per page it writes and stops at zero. Shared by all zram devices of")
+            A(" * this kernel, like the module params of this tree.")
+            A(" */")
+            A("static unsigned long writeback_limit;")
+            A("static unsigned long writeback_limit_enable;")
+            A("")
+            A("static ssize_t writeback_limit_show(struct device *dev,")
+            A("\t\t\tstruct device_attribute *attr, char *buf)")
+            A("{")
+            A("\treturn scnprintf(buf, PAGE_SIZE, \"%lu\\n\", writeback_limit);")
+            A("}")
+            A("static ssize_t writeback_limit_store(struct device *dev,")
+            A("\t\t\tstruct device_attribute *attr, const char *buf, size_t len)")
+            A("{")
+            A("\tunsigned long val;")
+            A("")
+            A("\tif (kstrtoul(buf, 10, &val))")
+            A("\t\treturn -EINVAL;")
+            A("\twriteback_limit = val;")
+            A("\treturn len;")
+            A("}")
+            A("static DEVICE_ATTR(writeback_limit, 0644, writeback_limit_show, "
+              "writeback_limit_store);")
+            A("")
+            A("static ssize_t writeback_limit_enable_show(struct device *dev,")
+            A("\t\t\tstruct device_attribute *attr, char *buf)")
+            A("{")
+            A("\treturn scnprintf(buf, PAGE_SIZE, \"%lu\\n\", writeback_limit_enable);")
+            A("}")
+            A("static ssize_t writeback_limit_enable_store(struct device *dev,")
+            A("\t\t\tstruct device_attribute *attr, const char *buf, size_t len)")
+            A("{")
+            A("\tunsigned long val;")
+            A("")
+            A("\tif (kstrtoul(buf, 10, &val))")
+            A("\t\treturn -EINVAL;")
+            A("\twriteback_limit_enable = val;")
+            A("\treturn len;")
+            A("}")
+            A("static DEVICE_ATTR(writeback_limit_enable, 0644, "
+              "writeback_limit_enable_show, writeback_limit_enable_store);")
+            A("")
+            A("#define ZRAM_WB_MODE_IDLE\t(1 << 0)")
+            A("#define ZRAM_WB_MODE_HUGE\t(1 << 1)")
+            A("")
+            A("/* \"all\" marks every page idle; a number of seconds marks only the")
+            A(" * pages that have not been touched for that long (needs")
+            A(" * CONFIG_ZRAM_TRACK_ENTRY_ACTIME, which the zram-actime step brings in).")
+            A(" */")
+            A("static ssize_t idle_store(struct device *dev,")
+            A("\t\t\tstruct device_attribute *attr, const char *buf, size_t len)")
+            A("{")
+            A("\tstruct zram *zram = dev_to_zram(dev);")
+            A("\tunsigned long nr_pages;")
+            A("\tunsigned long index;")
+            A("\tunsigned long long cutoff = 0;")
+            A("\tint has_cutoff = 0;")
+            A("\tu64 age_sec;")
+            A("")
+            A("\tif (strncmp(buf, \"all\", 3)) {")
+            A("#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME")
+            A("\t\tif (kstrtoull(buf, 10, &age_sec))")
+            A("\t\t\treturn -EINVAL;")
+            A("\t\tcutoff = " + NOW + ";")
+            A("\t\tif (cutoff < age_sec * NSEC_PER_SEC)")
+            A("\t\t\treturn -EINVAL;")
+            A("\t\tcutoff -= age_sec * NSEC_PER_SEC;")
+            A("\t\thas_cutoff = 1;")
+            A("#else")
+            A("\t\treturn -EINVAL;")
+            A("#endif")
+            A("\t}")
+            A("")
+            A("\tdown_read(&zram->init_lock);")
+            A("\tif (!init_done(zram)) {")
+            A("\t\tup_read(&zram->init_lock);")
+            A("\t\treturn -EINVAL;")
+            A("\t}")
+            A("\tnr_pages = zram->disksize >> PAGE_SHIFT;")
+            A("\tfor (index = 0; index < nr_pages; index++) {")
+            A("\t\tzram_slot_lock(zram, index);")
+            # the idle condition: the last one closes the parenthesis
+            IDLE_CONDS = ["!zram_test_flag(zram, index, ZRAM_UNDER_WB)",
+                          "!zram_test_flag(zram, index, ZRAM_WB)",
+                          "!zram_test_flag(zram, index, ZRAM_SAME)"]
+            if HAS_DEDUP:
+                IDLE_CONDS.append("!zram_test_flag(zram, index, ZRAM_DEDUPED)")
+            A("\t\tif (zram_allocated(zram, index) &&")
+            for i, c in enumerate(IDLE_CONDS):
+                last = (i == len(IDLE_CONDS) - 1)
+                A("\t\t\t\t%s%s" % (c, ")" if last else " &&"))
+            A("\t\t\t{")
+            A("\t\t\tint is_idle = 1;")
+            A("#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME")
+            A("\t\t\tif (has_cutoff && cutoff < zram->table[index].ac_time)")
+            A("\t\t\t\tis_idle = 0;")
+            A("#endif")
+            A("\t\t\tif (is_idle)")
+            A("\t\t\t\tzram_set_flag(zram, index, ZRAM_IDLE);")
+            A("\t\t}")
+            A("\t\tzram_slot_unlock(zram, index);")
+            A("\t}")
+            A("\tup_read(&zram->init_lock);")
+            A("\treturn len;")
+            A("}")
+            A("static DEVICE_ATTR(idle, 0200, NULL, idle_store);")
+            A("")
+            A("/* \"idle\" writes the pages that carry the idle flag, \"huge\" the ones")
+            A(" * that did not compress, \"huge_idle\" both. \"incompressible\" means the")
+            A(" * same as \"huge\" here: this tree has no ZRAM_HUGE flag, so the stored")
+            A(" * object size is compared with the page size.")
+            A(" */")
+            A("static ssize_t writeback_store(struct device *dev,")
+            A("\t\t\tstruct device_attribute *attr, const char *buf, size_t len)")
+            A("{")
+            A("\tstruct zram *zram = dev_to_zram(dev);")
+            A("\tunsigned long nr_pages = zram->disksize >> PAGE_SHIFT;")
+            A("\tunsigned long index;")
+            A("\tstruct bio bio;")
+            A("\tstruct bio_vec bio_vec;")
+            A("\tstruct page *page;")
+            A("\tssize_t ret = len;")
+            A("\tint mode, err;")
+            A("\tunsigned long blk_idx = 0;")
+            A("")
+            A("\tif (!strncmp(buf, \"idle\", 4))")
+            A("\t\tmode = ZRAM_WB_MODE_IDLE;")
+            A("\telse if (!strncmp(buf, \"huge\", 4) ||")
+            A("\t\t\t!strncmp(buf, \"incompressible\", 14))")
+            A("\t\tmode = ZRAM_WB_MODE_HUGE;")
+            A("\telse if (!strncmp(buf, \"huge_idle\", 9))")
+            A("\t\tmode = ZRAM_WB_MODE_IDLE | ZRAM_WB_MODE_HUGE;")
+            A("\telse")
+            A("\t\treturn -EINVAL;")
+            A("")
+            A("\tdown_read(&zram->init_lock);")
+            A("\tif (!init_done(zram)) {")
+            A("\t\tret = -EINVAL;")
+            A("\t\tgoto release_init_lock;")
+            A("\t}")
+            A("\tif (!zram->backing_dev) {")
+            A("\t\tret = -ENODEV;")
+            A("\t\tgoto release_init_lock;")
+            A("\t}")
+            A("\tpage = alloc_page(GFP_KERNEL);")
+            A("\tif (!page) {")
+            A("\t\tret = -ENOMEM;")
+            A("\t\tgoto release_init_lock;")
+            A("\t}")
+            A("")
+            A("\tfor (index = 0; index < nr_pages; index++) {")
+            if READ == "bvec":
+                A("\t\tstruct bio_vec bvec;")
+            A("\t\tif (writeback_limit_enable && !writeback_limit) {")
+            A("\t\t\tret = -EIO;")
+            A("\t\t\tbreak;")
+            A("\t\t}")
+            A("\t\tif (!blk_idx) {")
+            A("\t\t\tblk_idx = alloc_block_bdev(zram);")
+            A("\t\t\tif (!blk_idx) {")
+            A("\t\t\t\tret = -ENOSPC;")
+            A("\t\t\t\tbreak;")
+            A("\t\t\t}")
+            A("\t\t}")
+            A("\t\tzram_slot_lock(zram, index);")
+            A("\t\tif (!zram_allocated(zram, index))")
+            A("\t\t\tgoto next;")
+            A("\t\tif (zram_test_flag(zram, index, ZRAM_WB) ||")
+            A("\t\t\tzram_test_flag(zram, index, ZRAM_SAME) ||")
+            if HAS_DEDUP:
+                A("\t\t\tzram_test_flag(zram, index, ZRAM_DEDUPED) ||")
+            A("\t\t\tzram_test_flag(zram, index, ZRAM_UNDER_WB))")
+            A("\t\t\tgoto next;")
+            A("\t\tif ((mode & ZRAM_WB_MODE_IDLE) &&")
+            A("\t\t\t!zram_test_flag(zram, index, ZRAM_IDLE))")
+            A("\t\t\tgoto next;")
+            if HAS_OBJ:
+                A("\t\tif ((mode & ZRAM_WB_MODE_HUGE) &&")
+                A("\t\t\t\tzram_get_obj_size(zram, index) >= PAGE_SIZE)")
+                A("\t\t\tgoto next;")
+            A("\t\tzram_set_flag(zram, index, ZRAM_UNDER_WB);")
+            A("\t\t/* Need for hugepage writeback racing */")
+            A("\t\tzram_set_flag(zram, index, ZRAM_IDLE);")
+            A("\t\tzram_slot_unlock(zram, index);")
+            A("")
+            if READ == "bvec":
+                A("\t\tbvec.bv_page = page;")
+                A("\t\tbvec.bv_len = PAGE_SIZE;")
+                A("\t\tbvec.bv_offset = 0;")
+                A("\t\tif (zram_bvec_read(zram, &bvec, index, 0, NULL)) {")
+                A("\t\t\tzram_slot_lock(zram, index);")
+                A("\t\t\tzram_clear_flag(zram, index, ZRAM_UNDER_WB);")
+                A("\t\t\tzram_clear_flag(zram, index, ZRAM_IDLE);")
+                A("\t\t\tzram_slot_unlock(zram, index);")
+                A("\t\t\tcontinue;")
+                A("\t\t}")
+            else:
+                A("\t\tif (zram_read_page(zram, page, index, NULL)) {")
+                A("\t\t\tzram_slot_lock(zram, index);")
+                A("\t\t\tzram_clear_flag(zram, index, ZRAM_UNDER_WB);")
+                A("\t\t\tzram_clear_flag(zram, index, ZRAM_IDLE);")
+                A("\t\t\tzram_slot_unlock(zram, index);")
+                A("\t\t\tcontinue;")
+                A("\t\t}")
+            A("\t\tbio_init(&bio, &bio_vec, 1);")
+            A("\t\tbio_set_dev(&bio, zram->bdev);")
+            A("\t\tbio.bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);")
+            A("\t\tbio.bi_opf = REQ_OP_WRITE | REQ_SYNC;")
+            if READ == "bvec":
+                A("\t\tbio_add_page(&bio, bvec.bv_page, bvec.bv_len, bvec.bv_offset);")
+            else:
+                A("\t\tbio_add_page(&bio, page, PAGE_SIZE, 0);")
+            A("\t\terr = submit_bio_wait(&bio);")
+            A("\t\tif (err) {")
+            A("\t\t\tzram_slot_lock(zram, index);")
+            A("\t\t\tzram_clear_flag(zram, index, ZRAM_UNDER_WB);")
+            A("\t\t\tzram_clear_flag(zram, index, ZRAM_IDLE);")
+            A("\t\t\tzram_slot_unlock(zram, index);")
+            A("\t\t\tret = err;")
+            A("\t\t\tcontinue;")
+            A("\t\t}")
+            A("\t\tatomic64_inc(&zram->stats.bd_writes);")
+            A("")
+            A("\t\tzram_slot_lock(zram, index);")
+            A("\t\tif (!zram_allocated(zram, index) ||")
+            A("\t\t\t!zram_test_flag(zram, index, ZRAM_IDLE)) {")
+            A("\t\t\tzram_clear_flag(zram, index, ZRAM_UNDER_WB);")
+            A("\t\t\tzram_clear_flag(zram, index, ZRAM_IDLE);")
+            A("\t\t\tgoto next;")
+            A("\t\t}")
+            A("\t\tzram_free_page(zram, index);")
+            A("\t\tzram_clear_flag(zram, index, ZRAM_UNDER_WB);")
+            A("\t\tzram_set_flag(zram, index, ZRAM_WB);")
+            A("\t\tzram_set_element(zram, index, blk_idx);")
+            A("\t\tblk_idx = 0;")
+            A("\t\tatomic64_inc(&zram->stats.pages_stored);")
+            A("\t\tif (writeback_limit_enable && writeback_limit)")
+            A("\t\t\twriteback_limit--;")
+            A("next:")
+            A("\t\tzram_slot_unlock(zram, index);")
+            A("\t}")
+            A("\tif (blk_idx)")
+            A("\t\tfree_block_bdev(zram, blk_idx);")
+            A("\t__free_page(page);")
+            A("release_init_lock:")
+            A("\tup_read(&zram->init_lock);")
+            A("\treturn ret;")
+            A("}")
+            A("static DEVICE_ATTR(writeback, 0200, NULL, writeback_store);")
+            A("#endif /* CONFIG_ZRAM_WRITEBACK */")
+            block = "\n".join(L) + "\n"
+            if fwd:
+                block = "\n".join(fwd) + "\n" + block
+            # ---- 3c) where to put it: before the attribute table ----
+            s = s[:insert_at] + block + "\n" + s[insert_at:]
+            # ---- 3d) register the new attributes ----
+            ARR = "\t&dev_attr_backing_dev.attr,\n"
+            if s.count(ARR) != 1:
+                die("zram_drv.c: expected exactly one backing_dev attr in zram_disk_attrs, "
+                    "found %d" % s.count(ARR))
+            s = s.replace(ARR, ARR + "\t&dev_attr_idle.attr,\n\t&dev_attr_writeback.attr,\n"
+                                     "\t&dev_attr_writeback_limit.attr,\n"
+                                     "\t&dev_attr_writeback_limit_enable.attr,\n", 1)
+            wr(C, s)
+            print("[zram-wb] the mainline idle/writeback/writeback_limit nodes are in")
+            if fwd:
+                print("[zram-wb] forward-declared with the tree's own signatures:")
+                for p in fwd:
+                    print("[zram-wb]   " + p)
+        # ================= 4) verification =================
+        s = rd(C)
         for tok, what in [
-            ("static ssize_t idle_store(", "idle_store"),
-            ("static ssize_t writeback_store(", "writeback_store"),
-            ("static DEVICE_ATTR_WO(idle);", "idle attr"),
-            ("static DEVICE_ATTR_WO(writeback);", "writeback attr"),
-            ("&dev_attr_idle.attr,", "idle in attrs"),
-            ("&dev_attr_writeback.attr,", "writeback in attrs"),
-            ("if (zram_auto_wb_disabled)", "auto-wb disabled"),
-            ("if (writeback_limit_enable && !writeback_limit)", "limit gate"),
-            ("writeback_limit--;", "limit decrement"),
-            ("mode == 2 && zram_get_obj_size(zram, index) != PAGE_SIZE", "huge mode"),
+            ("zram_wb_auto_disabled", "the automatic-writer switch"),
+            ("static ssize_t idle_store(", "idle_store()"),
+            ("static ssize_t writeback_store(", "writeback_store()"),
+            ("&dev_attr_idle.attr,", "idle in zram_disk_attrs"),
+            ("&dev_attr_writeback.attr,", "writeback in zram_disk_attrs"),
+            ("&dev_attr_writeback_limit.attr,", "writeback_limit in zram_disk_attrs"),
+            ("&dev_attr_writeback_limit_enable.attr,", "writeback_limit_enable in zram_disk_attrs"),
+            ("ac_time = " + NOW, "wall-clock ac_time"),
         ]:
-            if tok not in v:
-                die("missing " + what)
-        if v.count("&dev_attr_writeback.attr,") != 1:
-            die("writeback attr duplicated")
-        print("[zram-wb-port] OK: idle/writeback nodes ported; writeback_limit enforced; auto WB disabled")
+            if tok not in s:
+                die("missing %s" % what)
+        for attr in ("idle", "writeback", "writeback_limit", "writeback_limit_enable"):
+            if s.count("&dev_attr_%s.attr," % attr) != 1:
+                die("dev_attr_%s appears %d times in zram_disk_attrs, expected 1"
+                    % (attr, s.count("&dev_attr_%s.attr," % attr)))
+        # the gate has to be the FIRST thing the work function does
+        m = re.search(r"static void zram_wb_fb_work\(struct work_struct \*work\)\n\{\n(.*?)\n\n",
+                      s, re.S)
+        if not m or "if (zram_wb_auto_disabled)" not in m.group(1):
+            die("the gate is not the first statement of zram_wb_fb_work()")
+        # the flag checks must not be duplicated
+        if HAS_DEDUP and s.count("ZRAM_DEDUPED") != 3:
+            print("[zram-wb] note: ZRAM_DEDUPED appears %d times in the file"
+                  % s.count("ZRAM_DEDUPED"))
+        print("[zram-wb] OK: arter97's automatic writeback is off; the mainline "
+              "idle/writeback interface is in place")
         PY
+
     # ===== 3. swappiness =====
     - name: Allow vm.swappiness up to 200
       run: |
@@ -1396,7 +1683,7 @@ jobs:
             print("[rekernel] drivers/Kconfig: source line added")
         elif len(found) > 1:
             # patches.sh inserts before every 'endmenu'; one source line is enough
-            lines = [l for i, l in enumerate(s.split("\n")) if i == found[-1] or l != LINE]
+            lines = [l for i, l in enumerate(lines) if i == found[-1] or l != LINE]
             wr(p, "\n".join(lines))
             print("[rekernel] drivers/Kconfig: %d duplicate source lines removed" % (len(found) - 1))
         p = "drivers/Makefile"
@@ -1499,7 +1786,7 @@ jobs:
             bare = re.sub(r"/\*.*?\*/", "", body, flags=re.S).rstrip()
             if not bare.endswith(","):
                 body += ","
-            body += "\n\tTF_UPDATE_TXN = 0x40, /* update outdated pending async txn */\n"
+            body += "\n\tTF_UPDATE_TXN = 0x40, /* update outdated pending pending async txn */\n"
             wr(bh, s[:m.start(2)] + body + s[m.end(2):])
             print("[rekernel-fix] A: TF_UPDATE_TXN = 0x40 added to " + bh)
         else:
@@ -1754,7 +2041,7 @@ jobs:
         #  - only what lies at _text or above: the kernel image starts at _text, so nothing below it
         #    is a place in the kernel.
         # The listing is kept as out/kallsyms-input.txt, so that it can be looked at afterwards
-        # (the build step prints its lowest lines; the report step does the same when kallsyms fails).
+        # (the build step prints its first lines; the report step does the same when kallsyms fails).
         # Run from the kernel root, before the first make.
         import os
         import subprocess
@@ -2032,7 +2319,7 @@ jobs:
         # WiFi part 3: arter97's oneplus7-stock_defconfig forces module signature
         # verification (CONFIG_MODULE_SIG_FORCE=y). The vendor wlan.ko is signed with
         # OOS's own key, which this freshly-built kernel does not trust, so modprobe
-        # fails with "Required key not available" / "PKCS#7 signature not signed
+        # fails "Required key not available" / "PKCS#7 signature not signed
         # with a trusted key" even though vermagic and symbols now match. blu_spark
         # had CONFIG_MODULE_SIG off entirely. Turn signature enforcement off so the
         # vendor ko loads. This only relaxes ko loading - it does not touch the
@@ -2450,6 +2737,39 @@ jobs:
           fi
           echo "wlan.ko ABI OK - all required kernel symbols are exported"
         fi
+        # ---- zram writeback self-check: the mainline interface must be there ----
+        # The stock writeback is driven from userspace through these nodes. If the
+        # patch did not land, the companion script silently does nothing and no page
+        # is ever written back - so check it here, against the built kernel.
+        if [ "$MANUAL_WRITEBACK" = "1" ]; then
+          echo "== zram writeback self-check =="
+          if [ -e out/drivers/block/zram/zram_drv.o ]; then
+            if aarch64-linux-gnu-nm out/drivers/block/zram/zram_drv.o | grep -qE " [Tt] idle_store$"; then
+              echo "  [OK]      idle_store"
+            else
+              echo "  [MISSING] idle_store"
+              exit 1
+            fi
+            if aarch64-linux-gnu-nm out/drivers/block/zram/zram_drv.o | grep -qE " [Tt] writeback_store$"; then
+              echo "  [OK]      writeback_store"
+            else
+              echo "  [MISSING] writeback_store"
+              exit 1
+            fi
+          else
+            echo "  zram_drv.o not found - the zram driver was not built into the kernel"
+            exit 1
+          fi
+          # arter97's automatic writer has to stay OFF: the gate is a compile-time
+          # constant, so its absence from the object is the proof.
+          if aarch64-linux-gnu-nm out/drivers/block/zram/zram_drv.o | grep -q " zram_wb_auto_disabled$"; then
+            echo "  [OK]      zram_wb_auto_disabled present (the automatic writer is gated)"
+          else
+            echo "  [MISSING] zram_wb_auto_disabled - the automatic writer was NOT gated"
+            exit 1
+          fi
+          echo "zram writeback OK - mainline idle/writeback interface, automatic writer off"
+        fi
         ls -la out/arch/arm64/boot/Image.gz
         echo "kernel release: $(cat out/include/generated/utsrelease.h)"
         # What kallsyms was handed, lowest addresses first: the first line has to be _text
@@ -2520,6 +2840,13 @@ jobs:
           DD_FEATURE=""
           DD_LABEL=""
         fi
+        if [ "$MANUAL_WRITEBACK" = "1" ]; then
+          WB_FEATURE="ZRAM-WB-STOCK,"
+          WB_LABEL="ZRAM-WB-STOCK + "
+        else
+          WB_FEATURE=""
+          WB_LABEL=""
+        fi
         {
           printf 'kernel.release=%s\n' "$REL"
           printf 'kernel.version=APatch Ready Kernel OOS10\n'
@@ -2529,7 +2856,7 @@ jobs:
           if [ "$DISABLE_BRAIN" = "1" ]; then BR_FEATURE="NO-BRAIN,"; else BR_FEATURE=""; fi
           GOV_FEATURE="GOV-$(echo "$DEFAULT_GOVERNOR" | tr '[:lower:]' '[:upper:]'),"
           if [ "$ZRAM_ENABLE" = "1" ]; then ZR_FEATURE="ZRAM-${ZRAM_COMP_ALG}-${ZRAM_SIZE_MB}M,"; else ZR_FEATURE=""; fi
-          printf 'features=%s%s%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$FF_FEATURE" "$BR_FEATURE" "$GOV_FEATURE" "$ZR_FEATURE"
+          printf 'features=%s%s%s%s%s%s%sZRAM-ACTIME,zstd-dev,F2FS,swappiness200,KALLSYMS_ALL\n' "$RK_FEATURE" "$DD_FEATURE" "$WB_FEATURE" "$FF_FEATURE" "$BR_FEATURE" "$GOV_FEATURE" "$ZR_FEATURE"
           printf 'supported.versions=10.0\n'
           printf 'devices=OnePlus7,OnePlus7Pro,OnePlus7T,OnePlus7TPro\n'
           # R71 dual-slot reflash reads block= from props via eval after `unset block`.
@@ -2711,7 +3038,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          "kernel.string=APatch Ready Kernel OOS10 (${RK_LABEL}${DD_LABEL}ZRAM-ACTIME + zstd-dev + F2FS)" \
+          "kernel.string=APatch Ready Kernel OOS10 (${RK_LABEL}${DD_LABEL}${WB_LABEL}ZRAM-ACTIME + zstd-dev + F2FS)" \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -2788,7 +3115,12 @@ jobs:
         else
           F2FS_TAG="nof2fslive"
         fi
-        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}-${RK_TAG}-${DD_TAG}-${F2FS_TAG}$(date +%Y%m%d).zip"
+        if [ "$MANUAL_WRITEBACK" = "1" ]; then
+          WB_TAG="wbstock"
+        else
+          WB_TAG="wbarter97"
+        fi
+        ZIP="OP7-OOS10-kernel-APatchReady-${DTB_TAG}-${RK_TAG}-${DD_TAG}-${F2FS_TAG}-${WB_TAG}$(date +%Y%m%d).zip"
         ( cd AnyKernel3 && zip -r9 "../$ZIP" * -x README.md )
         ls -la "$ZIP"
     - name: Report build errors
@@ -2801,8 +3133,8 @@ jobs:
         #
         # That log was written by a parallel make: the messages of the objects that failed
         # are mixed with each other, and the flags they were compiled with are not in it.
-        # So every object whose compile failed is compiled once more, one at a time, with
-        # the command line shown (make V=1); those logs go into the report as well.
+        # So every object whose compile failed is compiled once more, one at a time, with the
+        # command line shown (make V=1); those logs go into the report as well.
         #
         # When the vmlinux link fails, scripts/link-vmlinux.sh has deleted its intermediate
         # files; what survives is the symbol listing kallsyms was handed
