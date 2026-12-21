@@ -926,31 +926,70 @@ jobs:
         s = rd(p)
         if "static ssize_t mm_stat_show(" not in s:
             die("mm_stat_show() not found")
-        ORIG_OLD = "\t\t\t(orig_size << PAGE_SHIFT) / 1048576,\n"
-        ORIG_NEW = "\t\t\torig_size << PAGE_SHIFT,\n"
-        COMP_OLD = "\t\t\t((u64)atomic64_read(&zram->stats.compr_data_size)) / 1048576,\n"
-        COMP_NEW = "\t\t\t(u64)atomic64_read(&zram->stats.compr_data_size),\n"
+        # This tree prints the 9 mm_stat fields with the SAME format string and the
+        # SAME order as upstream v5.12/v6.8, but arter97 divided the first five
+        # fields by 1048576 (MiB) and the next two by 256 (MiB as well).
+        # Upstream prints the first five fields in BYTES and the rest as counts:
+        #
+        #   1 orig_size        bytes   upstream / bytes  here (after this step)
+        #   2 compr_data_size  bytes   upstream / bytes  here (after this step)
+        #   3 mem_used         bytes   upstream / MiB    here  -> apps read it as
+        #                                                bytes and show "0MB"
+        #   4 limit_pages      bytes   upstream / MiB    here
+        #   5 max_used         bytes   upstream / MiB    here
+        #   6 same_pages       count   upstream / MiB    here
+        #   7 pages_compacted  count   upstream / MiB    here
+        #   8,9                the tree's dedup sizes (upstream has huge_pages here)
+        #
+        # So a third-party app that follows upstream reads field 3 (mem_used) as
+        # bytes and gets "1361" -> "0MB", forever. Making the whole file upstream-
+        # identical fixes every app at once.
+        REPL = [
+            ("\t\t\t(orig_size << PAGE_SHIFT) / 1048576,\n",
+             "\t\t\torig_size << PAGE_SHIFT,\n"),
+            ("\t\t\t((u64)atomic64_read(&zram->stats.compr_data_size)) / 1048576,\n",
+             "\t\t\t(u64)atomic64_read(&zram->stats.compr_data_size),\n"),
+            ("\t\t\t(mem_used << PAGE_SHIFT) / 1048576,\n",
+             "\t\t\tmem_used << PAGE_SHIFT,\n"),
+            ("\t\t\t(zram->limit_pages << PAGE_SHIFT) / 1048576,\n",
+             "\t\t\tzram->limit_pages << PAGE_SHIFT,\n"),
+            ("\t\t\t(max_used << PAGE_SHIFT) / 1048576,\n",
+             "\t\t\tmax_used << PAGE_SHIFT,\n"),
+            ("\t\t\t((u64)atomic64_read(&zram->stats.same_pages)) / 256,\n",
+             "\t\t\t(u64)atomic64_read(&zram->stats.same_pages),\n"),
+            ("\t\t\t(atomic_long_read(&pool_stats.pages_compacted)) / 256,\n",
+             "\t\t\t(atomic_long_read(&pool_stats.pages_compacted)),\n"),
+        ]
         # Only touch the copy inside mm_stat_show(): slice the function body.
         start = s.index("static ssize_t mm_stat_show(")
         end = s.index("\nstatic ssize_t ", start + 30)
         body = s[start:end]
-        if ORIG_NEW in body and COMP_NEW in body and ORIG_OLD not in body and COMP_OLD not in body:
-            print("[zram-mmstat] already in bytes for orig/compr")
-        else:
-            if body.count(ORIG_OLD) != 1 or body.count(COMP_OLD) != 1:
-                die("expected exactly one MiB-scaled orig and compr line in mm_stat_show "
-                    "(found %d, %d)" % (body.count(ORIG_OLD), body.count(COMP_OLD)))
-            body = body.replace(ORIG_OLD, ORIG_NEW, 1).replace(COMP_OLD, COMP_NEW, 1)
+        changed = []
+        for old_s, new_s in REPL:
+            if new_s in body:
+                continue
+            if body.count(old_s) != 1:
+                die("expected exactly one %r in mm_stat_show (found %d)"
+                    % (old_s.strip(), body.count(old_s)))
+            body = body.replace(old_s, new_s, 1)
+            changed.append(old_s.strip())
+        if changed:
             wr(p, s[:start] + body + s[end:])
-            print("[zram-mmstat] mm_stat_show: orig/compr reported in bytes, arter97 fields kept")
+            print("[zram-mmstat] mm_stat_show: converted to the upstream unit layout "
+                  "(bytes / counts) - %d field(s): %s" % (len(changed), "; ".join(changed)))
+        else:
+            print("[zram-mmstat] mm_stat_show already matches the upstream unit layout")
         s2 = rd(p)
         st = s2.index("static ssize_t mm_stat_show(")
         en = s2.index("\nstatic ssize_t ", st + 30)
         b2 = s2[st:en]
-        if ORIG_OLD in b2 or COMP_OLD in b2:
-            die("MiB scaling is still present in mm_stat_show")
-        print("[zram-mmstat] OK: /sys/block/zramX/mm_stat first two fields are bytes; "
-              "compression ratio is readable by third-party apps")
+        for old_s, new_s in REPL:
+            if old_s in b2:
+                die("MiB scaling is still present in mm_stat_show: %r" % old_s.strip())
+            if new_s not in b2:
+                die("mm_stat_show is missing the upstream-style field: %r" % new_s.strip())
+        print("[zram-mmstat] OK: /sys/block/zramX/mm_stat now uses the upstream layout "
+              "(fields 1-5 in bytes, 6-7 as counts) - third-party apps read it correctly")
         PY
     # ===== 2b. zram writeback: stock (mainline-style), driven from userspace =====
     - name: Stock zram writeback (arter97's automatic writer off)
@@ -1365,6 +1404,7 @@ jobs:
             A("\tstruct bio_vec bio_vec;")
             A("\tstruct page *page;")
             A("\tssize_t ret = len;")
+            A("\tunsigned long written_pages = 0;")
             A("\tint mode, err;")
             A("\tunsigned long blk_idx = 0;")
             A("")
@@ -1481,12 +1521,21 @@ jobs:
             A("\t\tatomic64_inc(&zram->stats.pages_stored);")
             A("\t\tif (writeback_limit_enable && writeback_limit)")
             A("\t\t\twriteback_limit--;")
+            A("\t\twritten_pages++;")
             A("next:")
             A("\t\tzram_slot_unlock(zram, index);")
             A("\t}")
             A("\tif (blk_idx)")
             A("\t\tfree_block_bdev(zram, blk_idx);")
             A("\t__free_page(page);")
+            # 这条日志是"用户态驱动的回写"的唯一指纹。arter97 的内置回写会打
+            # "mark_idle() returned N" / "do_writeback()++" / "writeback: C/R/W MiB"，
+            # 移植的 writeback_store 以前完全静默，于是"到底是谁在回写"只能靠猜。
+            A("\tpr_info(\"zram-wb: userspace writeback: %lu pages | bd_count=%llu bd_reads=%llu bd_writes=%llu (pages)\",")
+            A("\t\twritten_pages,")
+            A("\t\t(u64)atomic64_read(&zram->stats.bd_count),")
+            A("\t\t(u64)atomic64_read(&zram->stats.bd_reads),")
+            A("\t\t(u64)atomic64_read(&zram->stats.bd_writes));")
             A("release_init_lock:")
             A("\tup_read(&zram->init_lock);")
             A("\treturn ret;")
